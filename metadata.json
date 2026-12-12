@@ -1,0 +1,6 @@
+{
+  "name": "TigerCloud Panel",
+  "description": "Full-stack game server management control panel with real-time WebSocket console, file manager, startup configuration, and multi-node administration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
