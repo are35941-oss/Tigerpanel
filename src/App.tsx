@@ -1,19 +1,25 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
+  Globe2,
   HardDrive,
+  KeyRound,
+  Layers,
   LogOut,
   Menu,
-  PlusSquare,
   Server,
+  Settings,
   Shield,
   Users,
   X,
 } from 'lucide-react';
+import { AccountSettingsView } from './components/AccountSettingsView';
 import { AdminDashboardView, AdminTab } from './components/AdminDashboardView';
 import { AuthScreen } from './components/AuthScreen';
 import { BrandMark, RoleBadge } from './components/BrandMark';
 import { ServerListView } from './components/ServerListView';
 import { ServerManageView } from './components/ServerManageView';
+import { ToastProvider } from './components/ToastProvider';
 import { User } from './types';
 
 type RouteState =
@@ -21,6 +27,7 @@ type RouteState =
   | { view: 'register' }
   | { view: 'servers' }
   | { view: 'server'; serverId: number }
+  | { view: 'account' }
   | { view: 'admin'; tab: AdminTab };
 
 function parseLocation(pathname: string, isAuthed: boolean, isPrivileged: boolean): RouteState {
@@ -32,15 +39,22 @@ function parseLocation(pathname: string, isAuthed: boolean, isPrivileged: boolea
   if (serverMatch) {
     return { view: 'server', serverId: Number(serverMatch[1]) };
   }
+  if (pathname === '/account') {
+    return { view: 'account' };
+  }
   if (pathname.startsWith('/admin') && isPrivileged) {
+    if (pathname === '/admin/locations') return { view: 'admin', tab: 'locations' };
     if (pathname === '/admin/nodes') return { view: 'admin', tab: 'nodes' };
+    if (pathname === '/admin/nests') return { view: 'admin', tab: 'nests' };
     if (pathname === '/admin/servers') return { view: 'admin', tab: 'servers' };
-    return { view: 'admin', tab: 'users' };
+    if (pathname === '/admin/users') return { view: 'admin', tab: 'users' };
+    if (pathname === '/admin/settings') return { view: 'admin', tab: 'settings' };
+    return { view: 'admin', tab: 'overview' };
   }
   return { view: 'servers' };
 }
 
-export default function App() {
+function PanelApp() {
   // Security: Keep JWT token strictly in React memory (never persisted to localStorage)
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
@@ -92,18 +106,37 @@ export default function App() {
   }
 
   const breadcrumb = (() => {
-    if (route.view === 'servers') return 'Dashboard / Servers';
+    if (route.view === 'servers') return 'Dashboard / My Servers';
     if (route.view === 'server') return `Dashboard / Servers / Instance #${route.serverId}`;
+    if (route.view === 'account') return 'Dashboard / Account & Security';
     if (route.view === 'admin') {
       const tabNames: Record<AdminTab, string> = {
-        users: 'User Management',
-        nodes: 'Node Management',
-        servers: 'Create Server',
+        overview: 'Overview',
+        locations: 'Locations',
+        nodes: 'Nodes & Allocations',
+        nests: 'Nests & Eggs',
+        servers: 'Servers Management',
+        users: 'Users Management',
+        settings: 'Panel Settings & Cloudflared',
       };
-      return `Admin Panel / ${tabNames[route.tab]}`;
+      return `Admin Control Center / ${tabNames[route.tab]}`;
     }
     return 'Dashboard';
   })();
+
+  const adminNavItems: Array<{
+    tab: AdminTab;
+    label: string;
+    icon: typeof Activity;
+  }> = [
+    { tab: 'overview', label: 'Overview', icon: Activity },
+    { tab: 'locations', label: 'Locations', icon: Globe2 },
+    { tab: 'nodes', label: 'Nodes', icon: HardDrive },
+    { tab: 'nests', label: 'Nests & Eggs', icon: Layers },
+    { tab: 'servers', label: 'Servers', icon: Server },
+    { tab: 'users', label: 'Users', icon: Users },
+    { tab: 'settings', label: 'Settings', icon: Settings },
+  ];
 
   const renderSidebarNav = () => (
     <div className="flex flex-col h-full">
@@ -137,56 +170,48 @@ export default function App() {
           <button
             type="button"
             onClick={() => navigate('/')}
-            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
               route.view === 'servers' || route.view === 'server'
                 ? 'bg-[#00F0FF]/12 text-[#00F0FF] border border-[#00F0FF]/25'
-                : 'text-slate-300 hover:bg-[#131C2E] hover:text-white border border-transparent'
+                : 'text-slate-300 hover:bg-[#161F33] hover:text-white border border-transparent'
             }`}
           >
             <Server className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>My Servers</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/account')}
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              route.view === 'account'
+                ? 'bg-[#00F0FF]/12 text-[#00F0FF] border border-[#00F0FF]/25'
+                : 'text-slate-300 hover:bg-[#161F33] hover:text-white border border-transparent'
+            }`}
+          >
+            <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Account & 2FA</span>
           </button>
         </div>
 
         {isPrivileged && (
           <div className="space-y-1" data-testid="admin-nav-section">
             <div className="px-3 pb-1 text-[11px] font-medium text-slate-500">Administration</div>
-            <button
-              type="button"
-              onClick={() => navigate('/admin/users')}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                route.view === 'admin' && route.tab === 'users'
-                  ? 'bg-[#FFD700]/12 text-[#FFD700] border border-[#FFD700]/25'
-                  : 'text-slate-300 hover:bg-[#131C2E] hover:text-white border border-transparent'
-              }`}
-            >
-              <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>User Management</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/admin/nodes')}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                route.view === 'admin' && route.tab === 'nodes'
-                  ? 'bg-[#FFD700]/12 text-[#FFD700] border border-[#FFD700]/25'
-                  : 'text-slate-300 hover:bg-[#131C2E] hover:text-white border border-transparent'
-              }`}
-            >
-              <HardDrive className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>VPS Nodes</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/admin/servers')}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                route.view === 'admin' && route.tab === 'servers'
-                  ? 'bg-[#FFD700]/12 text-[#FFD700] border border-[#FFD700]/25'
-                  : 'text-slate-300 hover:bg-[#131C2E] hover:text-white border border-transparent'
-              }`}
-            >
-              <PlusSquare className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Create Server</span>
-            </button>
+            {adminNavItems.map(({ tab, label, icon: Icon }) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => navigate(`/admin/${tab}`)}
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  route.view === 'admin' && route.tab === tab
+                    ? 'bg-[#FFD700]/12 text-[#FFD700] border border-[#FFD700]/25'
+                    : 'text-slate-300 hover:bg-[#161F33] hover:text-white border border-transparent'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
         )}
       </nav>
@@ -206,7 +231,7 @@ export default function App() {
         <button
           type="button"
           onClick={handleLogout}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#131C2E] border border-slate-800 text-xs font-medium text-slate-300 hover:border-slate-700 hover:text-white transition-colors cursor-pointer"
+          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#111827] border border-slate-800 text-xs font-medium text-slate-300 hover:border-slate-700 hover:text-white transition-colors cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
           Sign Out
@@ -216,9 +241,9 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[#070B12] text-slate-100 flex">
+    <div className="min-h-screen bg-[#0B0F19] text-slate-100 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-[260px] lg:flex-col lg:fixed lg:inset-y-0 bg-[#0A101B] border-r border-slate-800/85 z-20">
+      <aside className="hidden lg:flex lg:w-[260px] lg:flex-col lg:fixed lg:inset-y-0 bg-[#0D1322] border-r border-slate-800/85 z-20">
         {renderSidebarNav()}
       </aside>
 
@@ -230,7 +255,7 @@ export default function App() {
             aria-hidden="true"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-[272px] max-w-[82vw] bg-[#0A101B] border-r border-slate-800 z-50">
+          <aside className="relative w-[272px] max-w-[82vw] bg-[#0D1322] border-r border-slate-800 z-50">
             {renderSidebarNav()}
           </aside>
         </div>
@@ -238,14 +263,14 @@ export default function App() {
 
       {/* Main Workspace Area */}
       <div className="flex-1 flex flex-col min-w-0 lg:pl-[260px]">
-        {/* Top Bar (Clean single-row breadcrumb + contextual primary action) */}
-        <header className="h-16 px-4 sm:px-8 border-b border-slate-800/85 bg-[#070B12]/90 backdrop-blur flex items-center justify-between gap-4 sticky top-0 z-10">
+        {/* Top Bar */}
+        <header className="h-16 px-4 sm:px-8 border-b border-slate-800/85 bg-[#0B0F19]/90 backdrop-blur flex items-center justify-between gap-4 sticky top-0 z-10">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-2 rounded-lg bg-[#0D131F] border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              className="lg:hidden p-2 rounded-lg bg-[#111827] border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -253,19 +278,23 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-300">
+            <button
+              type="button"
+              onClick={() => navigate('/account')}
+              className="hidden sm:flex items-center gap-2 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
               <span className="font-medium">{user.username}</span>
               <RoleBadge role={user.role} isOwner={user.is_owner} />
-            </div>
+            </button>
 
             {isPrivileged && route.view !== 'admin' && (
               <button
                 type="button"
-                onClick={() => navigate('/admin/users')}
+                onClick={() => navigate('/admin/overview')}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#FFD700]/12 border border-[#FFD700]/35 text-[#FFD700] text-xs font-semibold hover:bg-[#FFD700]/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-                Admin Panel
+                Admin Center
               </button>
             )}
 
@@ -273,7 +302,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => navigate('/')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#131C2E] border border-slate-700 text-slate-200 text-xs font-semibold hover:border-[#00F0FF] hover:text-[#00F0FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#111827] border border-slate-700 text-slate-200 text-xs font-semibold hover:border-[#00F0FF] hover:text-[#00F0FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Server className="w-3.5 h-3.5" aria-hidden="true" />
                 Client View
@@ -302,6 +331,14 @@ export default function App() {
             />
           )}
 
+          {route.view === 'account' && (
+            <AccountSettingsView
+              token={token}
+              user={user}
+              onUserUpdated={(updated) => setUser(updated)}
+            />
+          )}
+
           {route.view === 'admin' && isPrivileged && (
             <AdminDashboardView
               token={token}
@@ -314,5 +351,13 @@ export default function App() {
         </main>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <PanelApp />
+    </ToastProvider>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Crown, Lock, Mail, User as UserIcon } from 'lucide-react';
+import { ArrowRight, Crown, KeyRound, Lock, Mail, ShieldCheck, User as UserIcon } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { User } from '../types';
 import { BrandMark } from './BrandMark';
@@ -16,6 +16,8 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
   const [email, setEmail] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [needs2FA, setNeeds2FA] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -50,11 +52,25 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
         });
         onAuthenticated(res.token, res.user);
       } else {
-        const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+        const res = await apiRequest<{
+          token?: string;
+          user?: User;
+          requires2FA?: boolean;
+          message?: string;
+        }>('/api/auth/login', {
           method: 'POST',
-          body: { identifier, password },
+          body: {
+            identifier,
+            password,
+            ...(needs2FA ? { totp_code: totpCode } : {}),
+          },
         });
-        onAuthenticated(res.token, res.user);
+        if (res.requires2FA) {
+          setNeeds2FA(true);
+          setTotpCode('');
+        } else if (res.token && res.user) {
+          onAuthenticated(res.token, res.user);
+        }
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
@@ -64,9 +80,9 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
   };
 
   return (
-    <div className="min-h-screen bg-[#070B12] text-slate-100 flex">
+    <div className="min-h-screen bg-[#0B0F19] text-slate-100 flex">
       {/* Left architectural brand rail on desktop */}
-      <aside className="hidden lg:flex lg:w-[46%] xl:w-[48%] flex-col justify-between p-12 border-r border-slate-800/80 bg-[#0A101B] relative overflow-hidden">
+      <aside className="hidden lg:flex lg:w-[46%] xl:w-[48%] flex-col justify-between p-12 border-r border-slate-800/80 bg-[#0D1322] relative overflow-hidden">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -top-28 -left-24 w-[420px] h-[420px] rounded-full bg-[#00F0FF]/[0.06] blur-3xl"
@@ -85,38 +101,38 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
 
         <div className="relative z-10 max-w-md space-y-6">
           <h1 className="font-display text-4xl font-bold tracking-tight text-white leading-[1.12]">
-            High-density game server orchestration without friction.
+            Production game server orchestration without friction.
           </h1>
           <p className="text-[15px] leading-relaxed text-slate-400">
-            Control live WebSocket consoles, inspect per-instance CPU and memory telemetry,
-            edit server configurations directly on disk, and provision multi-node clusters from a
-            single operational workspace.
+            Stream live container consoles over WebSockets, manage files and compressed backups,
+            schedule automated tasks, delegate subuser permissions, and orchestrate multi-node
+            Docker clusters from one operational plane.
           </p>
 
           <div className="pt-4 border-t border-slate-800/80 grid grid-cols-3 gap-6">
             <div>
               <div className="font-mono tabular-nums text-lg font-semibold text-[#00F0FF]">
-                WebSocket
+                Dockerode
               </div>
-              <div className="text-xs text-slate-400 mt-1">Real-time console I/O</div>
+              <div className="text-xs text-slate-400 mt-1">Container runtime</div>
             </div>
             <div>
               <div className="font-mono tabular-nums text-lg font-semibold text-white">
-                Multi-Node
+                8 Modules
               </div>
-              <div className="text-xs text-slate-400 mt-1">VPS daemon cluster</div>
+              <div className="text-xs text-slate-400 mt-1">Full server suite</div>
             </div>
             <div>
               <div className="font-mono tabular-nums text-lg font-semibold text-[#FFD700]">
-                RBAC
+                2FA + RBAC
               </div>
-              <div className="text-xs text-slate-400 mt-1">Owner & Admin tiers</div>
+              <div className="text-xs text-slate-400 mt-1">Owner & API keys</div>
             </div>
           </div>
         </div>
 
         <div className="relative z-10 text-xs text-slate-500">
-          TigerCloud Infrastructure Control · SQLite & Express Runtime
+          TigerCloud Infrastructure Control · Wings-Compatible Runtime
         </div>
       </aside>
 
@@ -134,7 +150,7 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
           <div
             role="tablist"
             aria-label="Authentication mode"
-            className="grid grid-cols-2 gap-1 p-1 bg-[#0D131F] border border-slate-800 rounded-lg mb-7"
+            className="grid grid-cols-2 gap-1 p-1 bg-[#111827] border border-slate-800 rounded-lg mb-7"
           >
             <button
               type="button"
@@ -142,11 +158,12 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
               aria-selected={mode === 'login'}
               onClick={() => {
                 setError(null);
+                setNeeds2FA(false);
                 onSwitchMode('login');
               }}
-              className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 mode === 'login'
-                  ? 'bg-[#131C2E] text-white border border-slate-700/80'
+                  ? 'bg-[#1A2438] text-white border border-slate-700/80'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -158,11 +175,12 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
               aria-selected={mode === 'register'}
               onClick={() => {
                 setError(null);
+                setNeeds2FA(false);
                 onSwitchMode('register');
               }}
-              className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 mode === 'register'
-                  ? 'bg-[#131C2E] text-white border border-slate-700/80'
+                  ? 'bg-[#1A2438] text-white border border-slate-700/80'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -172,12 +190,18 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
 
           <div className="mb-6">
             <h2 className="font-display text-2xl font-bold text-white tracking-tight">
-              {mode === 'register' ? 'Create your panel account' : 'Sign in to TigerCloud'}
+              {mode === 'register'
+                ? 'Create your panel account'
+                : needs2FA
+                  ? 'Two-factor verification'
+                  : 'Sign in to TigerCloud'}
             </h2>
             <p className="text-sm text-slate-400 mt-1.5">
               {mode === 'register'
                 ? 'Register with your username, email, and password to access your servers.'
-                : 'Enter your username or email and password to manage your instances.'}
+                : needs2FA
+                  ? 'Enter the 6-digit code from your authenticator app to finish signing in.'
+                  : 'Enter your username or email and password to manage your instances.'}
             </p>
           </div>
 
@@ -189,7 +213,7 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                 <p className="text-slate-300 text-xs mt-1 leading-relaxed">
                   No accounts exist yet. This first registered account will automatically be
                   assigned the <span className="font-semibold text-[#FFD700]">OWNER</span> role
-                  with full Admin Dashboard access.
+                  with full Admin Control Center access.
                 </p>
               </div>
             </div>
@@ -229,7 +253,7 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                       placeholder="e.g. tigeradmin"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
-                      className="w-full pl-10 pr-3.5 py-2.5 bg-[#0D131F] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
+                      className="w-full pl-10 pr-3.5 py-2.5 bg-[#111827] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
                     />
                   </div>
                 </div>
@@ -254,12 +278,12 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                       placeholder="you@domain.com"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      className="w-full pl-10 pr-3.5 py-2.5 bg-[#0D131F] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
+                      className="w-full pl-10 pr-3.5 py-2.5 bg-[#111827] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
                     />
                   </div>
                 </div>
               </>
-            ) : (
+            ) : !needs2FA ? (
               <div>
                 <label
                   htmlFor="login-identifier"
@@ -280,37 +304,83 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                     placeholder="username or you@domain.com"
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
-                    className="w-full pl-10 pr-3.5 py-2.5 bg-[#0D131F] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
+                    className="w-full pl-10 pr-3.5 py-2.5 bg-[#111827] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
                   />
                 </div>
               </div>
-            )}
+            ) : null}
 
-            <div>
-              <label
-                htmlFor="auth-password"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                Password
-              </label>
-              <div className="relative">
-                <Lock
-                  className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  id="auth-password"
-                  type="password"
-                  required
-                  minLength={6}
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder="Minimum 6 characters"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full pl-10 pr-3.5 py-2.5 bg-[#0D131F] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
-                />
+            {!needs2FA ? (
+              <div>
+                <label
+                  htmlFor="auth-password"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock
+                    className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    minLength={6}
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    placeholder="Minimum 6 characters"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full pl-10 pr-3.5 py-2.5 bg-[#111827] border border-slate-800 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
+                  />
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-lg bg-[#00F0FF]/[0.07] border border-[#00F0FF]/25 flex items-center gap-2.5 text-xs text-slate-300">
+                  <ShieldCheck className="w-4 h-4 text-[#00F0FF] shrink-0" aria-hidden="true" />
+                  <span>2FA is enabled on <strong className="text-white">{identifier}</strong>.</span>
+                </div>
+                <div>
+                  <label
+                    htmlFor="login-totp"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Authenticator Code (6 digits)
+                  </label>
+                  <div className="relative">
+                    <KeyRound
+                      className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-totp"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      required
+                      maxLength={8}
+                      placeholder="123456"
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      className="w-full pl-10 pr-3.5 py-2.5 bg-[#111827] border border-slate-800 rounded-lg font-mono text-base tracking-[0.25em] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF] transition-colors"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNeeds2FA(false);
+                    setTotpCode('');
+                    setError(null);
+                  }}
+                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Use a different account
+                </button>
+              </div>
+            )}
 
             <button
               type="submit"
@@ -321,12 +391,14 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                 {submitting
                   ? mode === 'register'
                     ? 'Creating account...'
-                    : 'Signing in...'
+                    : 'Verifying...'
                   : mode === 'register'
                     ? requiresFirstOwner
                       ? 'Register Owner Account'
                       : 'Register Account'
-                    : 'Sign In'}
+                    : needs2FA
+                      ? 'Verify & Sign In'
+                      : 'Sign In'}
               </span>
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -338,7 +410,10 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                 Already have an account?{' '}
                 <button
                   type="button"
-                  onClick={() => onSwitchMode('login')}
+                  onClick={() => {
+                    setNeeds2FA(false);
+                    onSwitchMode('login');
+                  }}
                   className="text-[#00F0FF] hover:underline font-medium cursor-pointer"
                 >
                   Sign in instead
@@ -349,7 +424,10 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
                 Need a new account?{' '}
                 <button
                   type="button"
-                  onClick={() => onSwitchMode('register')}
+                  onClick={() => {
+                    setNeeds2FA(false);
+                    onSwitchMode('register');
+                  }}
                   className="text-[#00F0FF] hover:underline font-medium cursor-pointer"
                 >
                   Create an account

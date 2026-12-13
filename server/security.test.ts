@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createTarGzArchive, extractArchiveSafely } from './archive';
 import {
   buildStartupCommand,
   canDeleteUser,
   canModifyUserRole,
+  computeJoinAddress,
   determineInitialRole,
+  generateClientApiKey,
+  hashApiKey,
+  hasServerPermission,
+  maskSecretToken,
+  parsePortRange,
   resolveSafeServerPath,
+  safeTokenEqual,
+  sanitizePluginFilename,
+  validateCloudflaredToken,
   validateEmail,
   validateFqdn,
+  validateMinecraftVersion,
+  validatePinggyToken,
   validatePort,
+  validateSubdomain,
   validateUsername,
 } from './security';
 
@@ -60,6 +75,34 @@ test('resolveSafeServerPath confines files inside baseDir and blocks traversal',
   assert.throws(() => resolveSafeServerPath(baseDir, 'file\0.txt'), /invalid characters/i);
 });
 
+test('parsePortRange expands ranges, lists, and rejects out-of-range ports', () => {
+  assert.deepEqual(parsePortRange('25565-25567'), [25565, 25566, 25567]);
+  assert.deepEqual(parsePortRange('25565, 25570-25571, 25565'), [25565, 25570, 25571]);
+  assert.throws(() => parsePortRange('80-85'), /1024/);
+  assert.throws(() => parsePortRange('25570-25565'), /Invalid port range/);
+});
+
+test('hasServerPermission grants full access to owner/admin and checks granular subuser permissions', () => {
+  assert.equal(hasServerPermission({ id: 1, role: 'OWNER' }, 99, null, 'backup.manage'), true);
+  assert.equal(hasServerPermission({ id: 5, role: 'USER' }, 5, null, 'backup.manage'), true);
+  assert.equal(
+    hasServerPermission({ id: 7, role: 'USER' }, 5, ['console.read', 'files.read'], 'files.read'),
+    true
+  );
+  assert.equal(
+    hasServerPermission({ id: 7, role: 'USER' }, 5, ['console.read', 'files.read'], 'files.write'),
+    false
+  );
+  assert.equal(hasServerPermission({ id: 7, role: 'USER' }, 5, null, 'console.read'), false);
+});
+
+test('generateClientApiKey produces ptlc_-prefixed token with matching SHA-256 hash', () => {
+  const generated = generateClientApiKey();
+  assert.ok(generated.fullKey.startsWith('ptlc_'));
+  assert.ok(generated.identifier.startsWith('ptlc_'));
+  assert.equal(hashApiKey(generated.fullKey), generated.keyHash);
+});
+
 test('input validators enforce expected bounds', () => {
   assert.equal(validateUsername('tiger_owner'), null);
   assert.notEqual(validateUsername('ab'), null);
@@ -76,22 +119,25 @@ test('input validators enforce expected bounds', () => {
   assert.equal(validateFqdn('-bad.host'), false);
 });
 
-test('buildStartupCommand constructs accurate command per egg type', () => {
-  const mc = buildStartupCommand({
+test('buildStartupCommand interpolates {{VAR}} Egg templates and handles fallbacks', () => {
+  const templated = buildStartupCommand({
     egg: 'minecraft-paper',
     javaVersion: 'Java 21 (Temurin)',
     memoryMb: 4096,
     serverJar: 'paper-1.21.4.jar',
     startupFlags: '-XX:+UseG1GC',
     port: 25565,
+    template: 'java -Xms128M -Xmx{{SERVER_MEMORY}}M {{STARTUP_FLAGS}} -jar {{SERVER_JARFILE}} nogui',
+    envVars: { SERVER_JARFILE: 'paper-1.21.4.jar', STARTUP_FLAGS: '-XX:+UseG1GC' },
   });
-  assert.match(mc, /temurin-21\/bin\/java/);
-  assert.match(mc, /-Xmx4096M/);
-  assert.match(mc, /-jar paper-1\.21\.4\.jar nogui/);
+  assert.equal(
+    templated,
+    'java -Xms128M -Xmx4096M -XX:+UseG1GC -jar paper-1.21.4.jar nogui'
+  );
 
   const bot = buildStartupCommand({
     egg: 'nodejs-bot',
-    javaVersion: 'Node.js 22 LTS',
+    javaVersion: 'Node.js 20 LTS',
     memoryMb: 512,
     serverJar: 'index.js',
     startupFlags: '--max-old-space-size=512',
@@ -99,3 +145,72 @@ test('buildStartupCommand constructs accurate command per egg type', () => {
   });
   assert.equal(bot, 'node --max-old-space-size=512 index.js');
 });
+
+test('createTarGzArchive and extractArchiveSafely round-trip server files with SHA-256 checksum', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-archive-test-'));
+  try {
+    const srcDir = path.join(tmpRoot, 'src');
+    const dstDir = path.join(tmpRoot, 'dst');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(dstDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'server.properties'), 'server-port=25565\n', 'utf8');
+
+    const archivePath = path.join(tmpRoot, 'backup.tar.gz');
+    const meta = await createTarGzArchive(srcDir, [], archivePath);
+    assert.ok(meta.bytes > 0);
+    assert.equal(meta.checksum.length, 64);
+
+    await extractArchiveSafely(archivePath, dstDir);
+    const extracted = fs.readFileSync(path.join(dstDir, 'server.properties'), 'utf8');
+    assert.equal(extracted, 'server-port=25565\n');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('daemon token comparison, MC version validation, plugin filename sanitization, and Pinggy token validation', () => {
+  assert.equal(safeTokenEqual('tc_node_abc123', 'tc_node_abc123'), true);
+  assert.equal(safeTokenEqual('tc_node_abc123', 'tc_node_xyz789'), false);
+  assert.equal(safeTokenEqual('short', 'longer_token'), false);
+
+  assert.equal(validateMinecraftVersion('1.21.4'), true);
+  assert.equal(validateMinecraftVersion('1.8.8'), true);
+  assert.equal(validateMinecraftVersion('../etc/passwd'), false);
+
+  assert.equal(sanitizePluginFilename('LuckPerms-Bukkit-5.4.jar'), 'LuckPerms-Bukkit-5.4.jar');
+  assert.equal(sanitizePluginFilename('../../evil/WorldEdit'), 'WorldEdit.jar');
+
+  assert.equal(validatePinggyToken(''), true);
+  assert.equal(validatePinggyToken('my_pinggy-token123'), true);
+  assert.equal(validatePinggyToken('bad; rm -rf /'), false);
+});
+
+test('subdomain validation, Cloudflared token safety, masking, and join_address computation', () => {
+  assert.equal(validateSubdomain(''), true);
+  assert.equal(validateSubdomain('node1.tigercloud.in'), true);
+  assert.equal(validateSubdomain('play.sub.example.com'), true);
+  assert.equal(validateSubdomain('not a domain'), false);
+  assert.equal(validateSubdomain('http://node1.tigercloud.in'), false);
+  assert.equal(validateSubdomain('singlelabel'), false);
+
+  assert.equal(validateCloudflaredToken(''), true);
+  assert.equal(
+    validateCloudflaredToken('eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaGlqa2xtbm9wIn0='),
+    true
+  );
+  assert.equal(validateCloudflaredToken('-flag-injection-attempt-123456'), false);
+  assert.equal(validateCloudflaredToken('token_with_shell;whoami_1234567890'), false);
+  assert.equal(validateCloudflaredToken('too_short'), false);
+
+  assert.equal(maskSecretToken(''), '');
+  assert.equal(
+    maskSecretToken('eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaGlqa2xtbm9wIn0='),
+    'eyJhIj••••••In0='
+  );
+
+  assert.equal(computeJoinAddress('node1.tigercloud.in', '123.45.67.89', 25565), 'node1.tigercloud.in:25565');
+  assert.equal(computeJoinAddress('', '123.45.67.89', 25565), '123.45.67.89:25565');
+  assert.equal(computeJoinAddress(null, '123.45.67.89', 25570), '123.45.67.89:25570');
+});
+
+

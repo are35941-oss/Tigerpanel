@@ -1,327 +1,543 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Cloud,
   Copy,
   Eye,
   EyeOff,
+  Globe,
+  HardDrive,
+  Info,
+  Network,
   Pencil,
   Plus,
   RefreshCw,
+  Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { formatMemoryMb } from '../lib/format';
-import { NodeItem } from '../types';
+import { LocationItem, NodeAllocation, NodeItem } from '../types';
+import { useToast } from './ToastProvider';
 
 interface AdminNodesSectionProps {
-  nodes: NodeItem[];
   token: string;
-  onChanged: () => Promise<void>;
+  nodes: NodeItem[];
+  locations: LocationItem[];
+  onRefresh: () => void;
 }
 
-interface NodeFormState {
-  name: string;
-  location: string;
-  fqdn: string;
-  scheme: 'https' | 'http';
-  memory_mb: string;
-  disk_mb: string;
-  daemon_port: string;
-  description: string;
-}
+export function AdminNodesSection({
+  token,
+  nodes,
+  onRefresh,
+}: AdminNodesSectionProps) {
+  const { notify } = useToast();
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-const EMPTY_FORM: NodeFormState = {
-  name: '',
-  location: '',
-  fqdn: '',
-  scheme: 'https',
-  memory_mb: '32768',
-  disk_mb: '512000',
-  daemon_port: '8080',
-  description: '',
-};
-
-export function AdminNodesSection({ nodes, token, onChanged }: AdminNodesSectionProps) {
-  const [formOpen, setFormOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [form, setForm] = useState<NodeFormState>(EMPTY_FORM);
+  // Create / Edit Node form state
+  const [showForm, setShowForm] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<number | null>(null);
+  const [name, setName] = useState('');
+  const [fqdn, setFqdn] = useState('');
+  const [subdomain, setSubdomain] = useState('');
+  const [memoryMb, setMemoryMb] = useState(8192);
+  const [diskMb, setDiskMb] = useState(50000);
+  const [cloudflaredToken, setCloudflaredToken] = useState('');
+  const [clearCfToken, setClearCfToken] = useState(false);
+  const [editingHasCfToken, setEditingHasCfToken] = useState(false);
+  const [editingCfPreview, setEditingCfPreview] = useState('');
+  const [showCfToken, setShowCfToken] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [revealedTokenId, setRevealedTokenId] = useState<number | null>(null);
-  const [copiedId, setCopiedId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
-  const openAddForm = () => {
-    setEditingId(null);
-    setForm(EMPTY_FORM);
-    setError(null);
-    setFormOpen(true);
+  // Session-only map of freshly submitted CF tokens so the 1-line command can optionally include --cf-token right after creation
+  const [recentCfTokens, setRecentCfTokens] = useState<Record<number, string>>({});
+
+  // One-line Auto-Connect Command panel
+  const [connectNodeId, setConnectNodeId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Ports / Allocations manager panel
+  const [allocNode, setAllocNode] = useState<NodeItem | null>(null);
+  const [allocList, setAllocList] = useState<NodeAllocation[]>([]);
+  const [allocIp, setAllocIp] = useState('');
+  const [allocPortExpr, setAllocPortExpr] = useState('25565-25580');
+  const [allocAlias, setAllocAlias] = useState('');
+  const [generatingAllocs, setGeneratingAllocs] = useState(false);
+
+  const panelOrigin = useMemo(() => {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return 'https://YOUR_PANEL_URL';
+  }, []);
+
+  const buildConnectCommand = (node: NodeItem) => {
+    const base = `sudo bash setup.sh --daemon --panel="${panelOrigin}" --token="${node.daemon_token}"`;
+    const recentCf = recentCfTokens[node.id];
+    if (recentCf) {
+      return `${base} --cf-token="${recentCf}"`;
+    }
+    return base;
   };
 
-  const openEditForm = (node: NodeItem) => {
-    setEditingId(node.id);
-    setForm({
-      name: node.name,
-      location: node.location,
-      fqdn: node.fqdn,
-      scheme: node.scheme,
-      memory_mb: String(node.memory_mb),
-      disk_mb: String(node.disk_mb),
-      daemon_port: String(node.daemon_port),
-      description: node.description,
-    });
-    setError(null);
-    setFormOpen(true);
+  const connectNode = useMemo(
+    () => (connectNodeId ? nodes.find((n) => n.id === connectNodeId) ?? null : null),
+    [connectNodeId, nodes]
+  );
+
+  const activeAllocNode = useMemo(
+    () => (allocNode ? nodes.find((n) => n.id === allocNode.id) ?? allocNode : null),
+    [allocNode, nodes]
+  );
+
+  const onlineNodesCount = useMemo(
+    () => nodes.filter((n) => Boolean(n.daemonStatus?.isOnline)).length,
+    [nodes]
+  );
+
+  const openCreateForm = () => {
+    setEditingNodeId(null);
+    setName('');
+    setFqdn('');
+    setSubdomain('');
+    setMemoryMb(8192);
+    setDiskMb(50000);
+    setCloudflaredToken('');
+    setClearCfToken(false);
+    setEditingHasCfToken(false);
+    setEditingCfPreview('');
+    setShowCfToken(false);
+    setShowForm(true);
+    window.setTimeout(() => nameInputRef.current?.focus(), 40);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const closeForm = () => {
+    setShowForm(false);
+    setEditingNodeId(null);
+    setName('');
+    setFqdn('');
+    setSubdomain('');
+    setMemoryMb(8192);
+    setDiskMb(50000);
+    setCloudflaredToken('');
+    setClearCfToken(false);
+    setEditingHasCfToken(false);
+    setEditingCfPreview('');
+    setShowCfToken(false);
+  };
+
+  const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    setError(null);
-    setNotice(null);
-
-    const payload = {
-      name: form.name.trim(),
-      location: form.location.trim(),
-      fqdn: form.fqdn.trim(),
-      scheme: form.scheme,
-      memory_mb: Number(form.memory_mb),
-      disk_mb: Number(form.disk_mb),
-      daemon_port: Number(form.daemon_port),
-      description: form.description.trim(),
-    };
-
     try {
-      if (editingId) {
-        await apiRequest(`/api/admin/nodes/${editingId}`, {
+      const trimmedCf = cloudflaredToken.trim();
+      const body: Record<string, unknown> = {
+        name: name.trim(),
+        fqdn: fqdn.trim(),
+        subdomain: subdomain.trim(),
+        memory_mb: Number(memoryMb),
+        disk_mb: Number(diskMb),
+      };
+
+      if (editingNodeId) {
+        if (clearCfToken) {
+          body.clear_cloudflared_token = true;
+        } else if (trimmedCf) {
+          body.cloudflared_token = trimmedCf;
+        }
+        await apiRequest(`/api/admin/nodes/${editingNodeId}`, {
           method: 'PATCH',
           token,
-          body: payload,
+          body,
         });
-        setNotice(`Updated node ${payload.name}.`);
+        if (clearCfToken) {
+          setRecentCfTokens((prev) => {
+            const copy = { ...prev };
+            delete copy[editingNodeId];
+            return copy;
+          });
+        } else if (trimmedCf) {
+          setRecentCfTokens((prev) => ({ ...prev, [editingNodeId]: trimmedCf }));
+        }
+        notify(`Node "${body.name}" updated.`, 'success');
+        closeForm();
+        onRefresh();
       } else {
-        await apiRequest('/api/admin/nodes', {
+        if (trimmedCf) {
+          body.cloudflared_token = trimmedCf;
+        }
+        const res = await apiRequest<{ node: NodeItem }>('/api/admin/nodes', {
           method: 'POST',
           token,
-          body: payload,
+          body,
         });
-        setNotice(`Added VPS node ${payload.name}.`);
+        if (trimmedCf) {
+          setRecentCfTokens((prev) => ({ ...prev, [res.node.id]: trimmedCf }));
+        }
+        notify(
+          `Node "${body.name}" created. Run the 1-line connect command on your VPS.`,
+          'success'
+        );
+        closeForm();
+        setConnectNodeId(res.node.id);
+        onRefresh();
       }
-      setFormOpen(false);
-      await onChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save node.');
+      notify(err instanceof Error ? err.message : 'Unable to save node.', 'error');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleRegenerateToken = async (node: NodeItem) => {
-    setError(null);
-    setNotice(null);
+  const startEdit = (n: NodeItem) => {
+    setEditingNodeId(n.id);
+    setName(n.name);
+    setFqdn(n.fqdn);
+    setSubdomain(n.subdomain || '');
+    setMemoryMb(n.memory_mb);
+    setDiskMb(n.disk_mb);
+    setCloudflaredToken('');
+    setClearCfToken(false);
+    setEditingHasCfToken(Boolean(n.has_cloudflared_token));
+    setEditingCfPreview(n.cloudflared_token_preview || '');
+    setShowCfToken(false);
+    setShowForm(true);
+    window.setTimeout(() => nameInputRef.current?.focus(), 40);
+  };
+
+  const rotateToken = async (n: NodeItem) => {
     try {
-      await apiRequest(`/api/admin/nodes/${node.id}`, {
+      await apiRequest(`/api/admin/nodes/${n.id}`, {
         method: 'PATCH',
         token,
         body: { regenerate_token: true },
       });
-      await onChanged();
-      setRevealedTokenId(node.id);
-      setNotice(`Rotated daemon token for ${node.name}.`);
+      notify(`Rotated Node Token for ${n.name}. Re-run the connect command on the VPS.`, 'success');
+      onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to rotate token.');
+      notify(err instanceof Error ? err.message : 'Failed to rotate token.', 'error');
     }
   };
 
-  const handleDelete = async (node: NodeItem) => {
-    setError(null);
-    setNotice(null);
+  const openAllocations = async (n: NodeItem) => {
+    setAllocNode(n);
+    setAllocIp(n.fqdn);
+    setAllocAlias(n.subdomain || n.fqdn);
     try {
-      await apiRequest(`/api/admin/nodes/${node.id}`, {
+      const res = await apiRequest<{ allocations: NodeAllocation[] }>(
+        `/api/admin/nodes/${n.id}/allocations`,
+        { token }
+      );
+      setAllocList(res.allocations);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to load port allocations.', 'error');
+    }
+  };
+
+  const handleGenerateAllocations = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeAllocNode) return;
+    setGeneratingAllocs(true);
+    try {
+      const res = await apiRequest<{ createdCount: number; totalRequested: number }>(
+        `/api/admin/nodes/${activeAllocNode.id}/allocations`,
+        {
+          method: 'POST',
+          token,
+          body: {
+            ip: allocIp.trim() || activeAllocNode.fqdn,
+            ports: allocPortExpr.trim(),
+            alias: allocAlias.trim() || activeAllocNode.subdomain || activeAllocNode.fqdn,
+          },
+        }
+      );
+      notify(
+        `Added ${res.createdCount} port allocation(s) to ${activeAllocNode.name}.`,
+        'success'
+      );
+      await openAllocations(activeAllocNode);
+      onRefresh();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to add ports.', 'error');
+    } finally {
+      setGeneratingAllocs(false);
+    }
+  };
+
+  const handleDeleteAllocation = async (allocId: number) => {
+    if (!activeAllocNode) return;
+    try {
+      await apiRequest(`/api/admin/nodes/${activeAllocNode.id}/allocations/${allocId}`, {
         method: 'DELETE',
         token,
       });
-      await onChanged();
-      setNotice(`Removed node ${node.name}.`);
+      setAllocList((prev) => prev.filter((a) => a.id !== allocId));
+      notify('Deleted unused port allocation.', 'info');
+      onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to delete node.');
+      notify(err instanceof Error ? err.message : 'Unable to delete port.', 'error');
     }
   };
 
-  const handleCopyToken = (node: NodeItem) => {
-    navigator.clipboard?.writeText(node.daemon_token).catch(() => {});
-    setCopiedId(node.id);
-    setTimeout(() => setCopiedId((c) => (c === node.id ? null : c)), 1800);
+  const handleDeleteNode = async (n: NodeItem) => {
+    try {
+      await apiRequest(`/api/admin/nodes/${n.id}`, { method: 'DELETE', token });
+      if (connectNodeId === n.id) setConnectNodeId(null);
+      if (allocNode?.id === n.id) setAllocNode(null);
+      notify(`Deleted node ${n.name}.`, 'info');
+      onRefresh();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete node.', 'error');
+    }
   };
 
+  const copyText = async (key: string, label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      notify(`Copied ${label}.`, 'success');
+      window.setTimeout(() => setCopiedId((curr) => (curr === key ? null : curr)), 2000);
+    } catch {
+      notify('Unable to access clipboard.', 'error');
+    }
+  };
+
+  const freePortsCount = allocList.filter((a) => !a.server_id).length;
+  const usedPortsCount = allocList.length - freePortsCount;
+
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-6">
+      {/* Header Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg font-semibold text-white">VPS Node Management</h2>
+          <h2 className="font-display text-lg font-semibold text-white">
+            Docker Nodes{' '}
+            <span className="font-mono text-sm font-normal text-slate-400">
+              ({nodes.length} {nodes.length === 1 ? 'Node' : 'Nodes'} · {onlineNodesCount} Online)
+            </span>
+          </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Register physical or VPS daemon hosts with FQDN, resource caps, and authentication tokens.
+            Configure VPS nodes, custom subdomains, port pools, and per-node Cloudflared Tunnels.
           </p>
         </div>
 
         <button
           type="button"
-          onClick={openAddForm}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] transition-colors whitespace-nowrap cursor-pointer"
+          onClick={openCreateForm}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] transition-colors cursor-pointer self-start sm:self-auto"
         >
-          <Plus className="w-4 h-4" aria-hidden="true" />
-          Add Node
+          <Plus className="w-4 h-4" />
+          {nodes.length === 0 ? '+ Create First Node' : 'Create Node'}
         </button>
       </div>
 
-      {error && (
-        <div role="alert" className="px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/35 text-sm text-red-300">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="px-4 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-sm text-emerald-300">
-          {notice}
-        </div>
-      )}
-
-      {formOpen && (
+      {/* Create / Edit Node Form */}
+      {showForm && (
         <form
-          onSubmit={handleSubmit}
-          className="rounded-xl bg-[#0D131F] border border-[#00F0FF]/40 p-5 space-y-4"
+          onSubmit={handleSaveNode}
+          data-testid="create-node-form"
+          className="bg-[#111827] border border-[#00F0FF]/40 rounded-xl p-6 space-y-5"
         >
-          <div className="flex items-center justify-between">
-            <h3 className="font-display text-base font-semibold text-white">
-              {editingId ? 'Edit VPS Node' : 'Register New VPS Node'}
-            </h3>
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white">
+                {editingNodeId ? 'Edit Node Settings' : 'Create Node'}
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Generates a unique <code className="font-mono text-[#00F0FF]">tc_node_...</code>{' '}
+                token, default port pool, and one-line auto-connect command.
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => setFormOpen(false)}
-              className="text-xs text-slate-400 hover:text-white cursor-pointer"
+              onClick={closeForm}
+              className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white cursor-pointer"
             >
-              Cancel
+              <X className="w-4 h-4" />
+              Close
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label htmlFor="node-name" className="block text-xs font-medium text-slate-300 mb-1.5">
                 Node Name
               </label>
               <input
+                ref={nameInputRef}
                 id="node-name"
                 type="text"
                 required
-                placeholder="AP-South Singapore"
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="node-location" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Location
-              </label>
-              <input
-                id="node-location"
-                type="text"
-                required
-                placeholder="Singapore, SG"
-                value={form.location}
-                onChange={(e) => setForm({ ...form, location: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
+                minLength={2}
+                maxLength={64}
+                placeholder="India-Node-1"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF]"
               />
             </div>
 
             <div>
               <label htmlFor="node-fqdn" className="block text-xs font-medium text-slate-300 mb-1.5">
-                FQDN
+                Node IP / Host
               </label>
               <input
                 id="node-fqdn"
                 type="text"
                 required
-                placeholder="sg-01.tigercloud.io"
-                value={form.fqdn}
-                onChange={(e) => setForm({ ...form, fqdn: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg font-mono text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
+                placeholder="123.45.67.89"
+                value={fqdn}
+                onChange={(e) => setFqdn(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF]"
               />
             </div>
 
             <div>
-              <label htmlFor="node-memory" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Total RAM Limit (MB)
+              <label htmlFor="node-ram" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Total RAM (MB)
               </label>
               <input
-                id="node-memory"
+                id="node-ram"
                 type="number"
-                required
                 min={512}
-                value={form.memory_mb}
-                onChange={(e) => setForm({ ...form, memory_mb: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg font-mono text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
+                required
+                value={memoryMb}
+                onChange={(e) => setMemoryMb(Number(e.target.value))}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white focus:outline-none focus:border-[#00F0FF]"
               />
             </div>
 
             <div>
               <label htmlFor="node-disk" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Total Disk Limit (MB)
+                Total Disk (MB)
               </label>
               <input
                 id="node-disk"
                 type="number"
-                required
                 min={1024}
-                value={form.disk_mb}
-                onChange={(e) => setForm({ ...form, disk_mb: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg font-mono text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
+                required
+                value={diskMb}
+                onChange={(e) => setDiskMb(Number(e.target.value))}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white focus:outline-none focus:border-[#00F0FF]"
               />
+            </div>
+          </div>
+
+          {/* Custom Subdomain & Cloudflared Tunnel Token */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1 border-t border-slate-800/70">
+            <div>
+              <label
+                htmlFor="node-subdomain"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#00F0FF]" />
+                Node Custom Domain / Subdomain (Optional)
+              </label>
+              <input
+                id="node-subdomain"
+                type="text"
+                placeholder="node1.tigercloud.in or play.tigercloud.in"
+                value={subdomain}
+                onChange={(e) => setSubdomain(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF]"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Servers on this node display{' '}
+                <code className="font-mono text-[#00F0FF]">
+                  {subdomain.trim() || fqdn.trim() || 'node1.tigercloud.in'}:PORT
+                </code>{' '}
+                as their player join address.
+              </p>
             </div>
 
             <div>
-              <label htmlFor="node-port" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Daemon Port
+              <label
+                htmlFor="node-cf-token"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
+              >
+                <Cloud className="w-3.5 h-3.5 text-[#FFD700]" />
+                Cloudflared Tunnel Token (Optional)
               </label>
-              <input
-                id="node-port"
-                type="number"
-                required
-                min={1024}
-                max={65535}
-                value={form.daemon_port}
-                onChange={(e) => setForm({ ...form, daemon_port: e.target.value })}
-                className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg font-mono text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
-              />
+              <div className="relative">
+                <input
+                  id="node-cf-token"
+                  type={showCfToken ? 'text' : 'password'}
+                  autoComplete="off"
+                  disabled={clearCfToken}
+                  placeholder={
+                    editingHasCfToken
+                      ? `Saved (${editingCfPreview}) — enter new token to replace`
+                      : 'eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)'
+                  }
+                  value={cloudflaredToken}
+                  onChange={(e) => setCloudflaredToken(e.target.value)}
+                  className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FFD700] disabled:opacity-45"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCfToken((v) => !v)}
+                  aria-label={showCfToken ? 'Hide Cloudflared token' : 'Show Cloudflared token'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 mt-1">
+                <p className="text-[11px] text-slate-500">
+                  Daemon auto-runs <code className="font-mono text-slate-400">cloudflared tunnel run --token</code> on connect.
+                </p>
+                {editingNodeId && editingHasCfToken && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-red-300 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={clearCfToken}
+                      onChange={(e) => {
+                        setClearCfToken(e.target.checked);
+                        if (e.target.checked) setCloudflaredToken('');
+                      }}
+                      className="rounded border-slate-700 bg-[#0B0F19]"
+                    />
+                    Remove saved token
+                  </label>
+                )}
+              </div>
             </div>
           </div>
 
-          <div>
-            <label htmlFor="node-desc" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Hardware Notes (Optional)
-            </label>
-            <input
-              id="node-desc"
-              type="text"
-              placeholder="AMD EPYC 9354P · 2x NVMe RAID-1"
-              value={form.description}
-              onChange={(e) => setForm({ ...form, description: e.target.value })}
-              className="w-full px-3 py-2 bg-[#070B12] border border-slate-800 rounded-lg text-sm text-slate-100 focus:outline-none focus:border-[#00F0FF]"
-            />
+          {/* DNS Helper Tooltip / Note */}
+          <div
+            data-testid="dns-helper-note"
+            className="rounded-lg bg-[#0B1222] border border-[#00F0FF]/25 p-3.5 flex items-start gap-2.5 text-xs text-slate-300 leading-relaxed"
+          >
+            <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              Point your subdomain (e.g.,{' '}
+              <code className="font-mono text-[#00F0FF]">node1.tigercloud.in</code>) via Cloudflare
+              DNS (A/CNAME record) to this Node&apos;s IP (with Proxy/Orange Cloud{' '}
+              <strong className="text-amber-300">OFF</strong> for Minecraft TCP ports) so players
+              can join directly using{' '}
+              <code className="font-mono text-[#00F0FF]">node1.tigercloud.in:PORT</code>.
+            </p>
           </div>
 
-          <div className="flex items-center gap-2 pt-1">
+          <div className="flex items-center gap-3">
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] disabled:opacity-50 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] disabled:opacity-50 cursor-pointer"
             >
-              {saving ? 'Saving...' : editingId ? 'Save Node Changes' : 'Create Node'}
+              <Plus className="w-4 h-4" />
+              {saving
+                ? 'Saving...'
+                : editingNodeId
+                  ? 'Save Node Settings'
+                  : 'Create Node & Generate Command'}
             </button>
             <button
               type="button"
-              onClick={() => setFormOpen(false)}
-              className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs font-medium hover:text-white cursor-pointer"
+              onClick={closeForm}
+              className="px-4 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-300 hover:text-white cursor-pointer"
             >
               Cancel
             </button>
@@ -329,132 +545,475 @@ export function AdminNodesSection({ nodes, token, onChanged }: AdminNodesSection
         </form>
       )}
 
-      {/* Nodes list */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {nodes.map((node) => {
-          const allocMem = node.allocated_memory_mb ?? 0;
-          const allocDisk = node.allocated_disk_mb ?? 0;
-          const memPct = Math.min(100, Math.round((allocMem / Math.max(1, node.memory_mb)) * 100));
-          const diskPct = Math.min(100, Math.round((allocDisk / Math.max(1, node.disk_mb)) * 100));
-          const isRevealed = revealedTokenId === node.id;
-
-          return (
-            <article
-              key={node.id}
-              className="rounded-xl bg-[#0D131F] border border-slate-800/90 p-5 space-y-4"
+      {/* One-Line Auto-Connect Command Banner */}
+      {connectNode && (
+        <div
+          data-testid="node-connect-command-panel"
+          className="bg-[#0D1526] border border-[#00F0FF]/50 rounded-xl p-5 space-y-3.5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-[#00F0FF]" />
+                <h3 className="font-display text-sm font-semibold text-white">
+                  One-Line Auto-Connect Command — {connectNode.name}
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase border ${
+                    connectNode.daemonStatus?.isOnline
+                      ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      connectNode.daemonStatus?.isOnline
+                        ? 'bg-emerald-400 animate-pulse'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  {connectNode.daemonStatus?.isOnline ? 'LIVE / ONLINE' : 'Waiting for Daemon...'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                Run this single command on your Ubuntu/Debian VPS (
+                <code className="font-mono text-slate-300">{connectNode.fqdn}</code>). It installs
+                Docker &amp; <code className="font-mono text-slate-300">cloudflared</code>, saves{' '}
+                <code className="font-mono text-slate-300">.env.daemon</code>, starts PM2, and turns
+                this node <span className="text-emerald-400 font-medium">ONLINE</span> within 3
+                seconds.
+                {connectNode.has_cloudflared_token && !recentCfTokens[connectNode.id] && (
+                  <> Your saved Cloudflared Tunnel token will auto-sync automatically on connect.</>
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConnectNodeId(null)}
+              aria-label="Dismiss connect command"
+              className="p-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-white cursor-pointer"
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h3 className="font-display text-base font-semibold text-white truncate">
-                    {node.name}
-                  </h3>
-                  <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-400 mt-0.5">
-                    <span className="font-mono text-[#00F0FF]">{node.fqdn}</span>
-                    <span aria-hidden="true" className="text-slate-600">·</span>
-                    <span>{node.location}</span>
-                    <span aria-hidden="true" className="text-slate-600">·</span>
-                    <span className="font-mono">:{node.daemon_port}</span>
-                  </div>
-                </div>
+              <X className="w-4 h-4" />
+            </button>
+          </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openEditForm(node)}
-                    aria-label={`Edit node ${node.name}`}
-                    className="p-2 rounded-lg bg-[#131C2E] border border-slate-700 text-slate-300 hover:border-[#00F0FF] hover:text-[#00F0FF] transition-colors cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(node)}
-                    aria-label={`Delete node ${node.name}`}
-                    className="p-2 rounded-lg bg-[#131C2E] border border-slate-700 text-slate-400 hover:border-red-500/50 hover:text-red-400 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-
-              {node.description && (
-                <p className="text-xs text-slate-400">{node.description}</p>
+          <div className="flex flex-col lg:flex-row lg:items-center gap-2.5 bg-[#060911] border border-slate-800 rounded-lg p-3">
+            <code
+              data-testid="one-line-connect-cmd"
+              className="flex-1 font-mono text-xs text-[#00F0FF] break-all select-all leading-relaxed"
+            >
+              {buildConnectCommand(connectNode)}
+            </code>
+            <button
+              type="button"
+              onClick={() =>
+                copyText(
+                  `cmd-${connectNode.id}`,
+                  '1-line Daemon Connect Command',
+                  buildConnectCommand(connectNode)
+                )
+              }
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] shrink-0 cursor-pointer"
+            >
+              {copiedId === `cmd-${connectNode.id}` ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy Command
+                </>
               )}
+            </button>
+          </div>
 
-              {/* Allocation bars */}
-              <div className="grid grid-cols-2 gap-4 pt-1">
-                <div>
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
-                    <span>RAM Allocated</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {formatMemoryMb(allocMem)} / {formatMemoryMb(node.memory_mb)}
-                    </span>
-                  </div>
-                  <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div className="h-full bg-[#00F0FF]" style={{ width: `${memPct}%` }} />
-                  </div>
-                </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
+              <span>
+                Panel URL: <span className="text-slate-200">{panelOrigin}</span>
+              </span>
+              <span>
+                Token: <span className="text-[#FFD700]">{connectNode.daemon_token}</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  copyText(`tok-${connectNode.id}`, 'Node Token', connectNode.daemon_token)
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#111827] border border-slate-700 text-slate-200 hover:border-[#00F0FF] cursor-pointer"
+              >
+                <Copy className="w-3 h-3" />
+                Copy Token
+              </button>
+              <button
+                type="button"
+                onClick={() => rotateToken(connectNode)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/10 border border-amber-500/35 text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Rotate Token
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
-                <div>
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
-                    <span>Disk Allocated</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {formatMemoryMb(allocDisk)} / {formatMemoryMb(node.disk_mb)}
-                    </span>
-                  </div>
-                  <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div className="h-full bg-[#3B82F6]" style={{ width: `${diskPct}%` }} />
-                  </div>
-                </div>
-              </div>
+      {/* Empty State when 0 Nodes exist */}
+      {nodes.length === 0 ? (
+        <div
+          data-testid="nodes-empty-state"
+          className="rounded-xl bg-[#111827] border border-slate-800/90 p-10 text-center space-y-3"
+        >
+          <HardDrive className="w-10 h-10 text-slate-600 mx-auto" aria-hidden="true" />
+          <h3 className="font-display text-lg font-semibold text-white">0 Nodes</h3>
+          <p className="text-sm text-slate-400 max-w-md mx-auto">
+            No VPS nodes are connected yet. Create your first node to configure its subdomain, port
+            pool, Cloudflared tunnel, and 1-line connect command.
+          </p>
+          {!showForm && (
+            <button
+              type="button"
+              onClick={openCreateForm}
+              className="mt-2 inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#00F0FF] text-[#050A14] text-sm font-semibold hover:bg-[#38F5FF] transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              + Create First Node
+            </button>
+          )}
+        </div>
+      ) : (
+        /* Node Cards */
+        <div className="space-y-3">
+          {nodes.map((n) => {
+            const isOnline = Boolean(n.daemonStatus?.isOnline);
+            const cfActive = Boolean(n.daemonStatus?.cloudflaredActive);
+            const cfStatus = n.daemonStatus?.cloudflaredStatus ?? 'inactive';
+            const cmd = buildConnectCommand(n);
+            return (
+              <div
+                key={n.id}
+                data-testid={`node-card-${n.id}`}
+                className={`bg-[#111827] border rounded-xl p-5 space-y-3 transition-colors ${
+                  isOnline ? 'border-emerald-500/45' : 'border-slate-800/90'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <HardDrive
+                        className={`w-4 h-4 shrink-0 ${
+                          isOnline ? 'text-emerald-400' : 'text-[#FFD700]'
+                        }`}
+                      />
+                      <h3 className="font-display text-sm font-semibold text-white">{n.name}</h3>
+                      <span
+                        data-testid={`node-status-${n.id}`}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-bold tracking-wider uppercase border ${
+                          isOnline
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                            : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                          }`}
+                        />
+                        {isOnline ? 'LIVE / ONLINE' : 'OFFLINE'}
+                      </span>
 
-              {/* Daemon Token row */}
-              <div className="pt-3 border-t border-slate-800/80 space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-500">
-                  <span>Daemon Auth Token</span>
-                  <span className="font-mono tabular-nums text-slate-400">
-                    {node.server_count ?? 0} hosted {(node.server_count ?? 0) === 1 ? 'server' : 'servers'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#070B12] border border-slate-800">
-                  <code className="flex-1 font-mono text-[11px] text-slate-300 truncate">
-                    {isRevealed ? node.daemon_token : `${node.daemon_token.slice(0, 14)}••••••••••••••••••••`}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => setRevealedTokenId(isRevealed ? null : node.id)}
-                    aria-label={isRevealed ? `Hide token for ${node.name}` : `Reveal token for ${node.name}`}
-                    className="text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyToken(node)}
-                    aria-label={`Copy token for ${node.name}`}
-                    className="text-slate-400 hover:text-[#00F0FF] cursor-pointer"
-                  >
-                    {copiedId === node.id ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      {/* Live Cloudflared Tunnel Badge */}
+                      <span
+                        data-testid={`node-cf-badge-${n.id}`}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                          cfActive
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                            : cfStatus === 'starting'
+                              ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                              : 'bg-slate-800/70 border-slate-700/80 text-slate-400'
+                        }`}
+                      >
+                        <Cloud className="w-3 h-3" />
+                        Cloudflared Tunnel: {cfActive ? 'Active' : 'Inactive'}
+                      </span>
+
+                      {n.subdomain ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-xs text-[#00F0FF]">
+                          <Globe className="w-3 h-3" />
+                          {n.subdomain}
+                          <span className="text-slate-500">({n.fqdn})</span>
+                        </span>
+                      ) : (
+                        <span className="font-mono text-xs text-[#00F0FF]">{n.fqdn}</span>
+                      )}
+                    </div>
+
+                    <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+                      <span>
+                        RAM: {n.allocated_memory_mb ?? 0} / {n.memory_mb} MB
+                      </span>
+                      <span>
+                        Disk: {n.allocated_disk_mb ?? 0} / {n.disk_mb} MB
+                      </span>
+                      <span className="text-emerald-400">
+                        Ports: {n.free_allocations ?? 0} free / {n.total_allocations ?? 0}
+                      </span>
+                      {n.has_cloudflared_token && (
+                        <span className="text-[#FFD700]">
+                          CF Token: {n.cloudflared_token_preview}
+                        </span>
+                      )}
+                    </div>
+
+                    {isOnline && n.daemonStatus ? (
+                      <div className="text-[11px] font-mono text-emerald-300/90 flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
+                        <span>Host: {n.daemonStatus.hostname}</span>
+                        <span>
+                          Docker: {n.daemonStatus.dockerAvailable ? 'Connected' : 'Unavailable'}
+                        </span>
+                        <span>
+                          Host RAM: {n.daemonStatus.memUsedMb} / {n.daemonStatus.memTotalMb} MB
+                        </span>
+                        <span>Containers: {n.daemonStatus.runningContainers}</span>
+                        {n.daemonStatus.cloudflaredError && (
+                          <span className="text-amber-300">
+                            CF: {n.daemonStatus.cloudflaredError}
+                          </span>
+                        )}
+                      </div>
                     ) : (
-                      <Copy className="w-3.5 h-3.5" />
+                      <div className="mt-2 flex flex-col sm:flex-row sm:items-center gap-2 bg-[#060911] border border-slate-800/90 rounded-lg px-3 py-2">
+                        <code className="font-mono text-[11px] text-slate-300 truncate flex-1">
+                          {cmd}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(`inline-cmd-${n.id}`, `Connect command (${n.name})`, cmd)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#00F0FF]/15 border border-[#00F0FF]/35 text-[11px] font-semibold text-[#00F0FF] hover:bg-[#00F0FF]/25 shrink-0 cursor-pointer"
+                        >
+                          {copiedId === `inline-cmd-${n.id}` ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              Copy 1-Line Command
+                            </>
+                          )}
+                        </button>
+                      </div>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleRegenerateToken(node)}
-                    aria-label={`Regenerate token for ${node.name}`}
-                    title="Rotate daemon token"
-                    className="text-slate-400 hover:text-[#FFD700] cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setConnectNodeId(connectNodeId === n.id ? null : n.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00F0FF]/10 border border-[#00F0FF]/35 text-xs text-[#00F0FF] hover:bg-[#00F0FF]/20 cursor-pointer"
+                    >
+                      <Terminal className="w-3.5 h-3.5" />
+                      Connect Command
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openAllocations(n)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-200 hover:border-[#00F0FF] hover:text-[#00F0FF] cursor-pointer"
+                    >
+                      <Network className="w-3.5 h-3.5" />
+                      Ports / Allocations
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startEdit(n)}
+                      aria-label={`Edit ${n.name}`}
+                      className="p-1.5 rounded-lg bg-[#0B0F19] border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteNode(n)}
+                      aria-label={`Delete ${n.name}`}
+                      className="p-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 hover:bg-red-500/20 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
-            </article>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Node Ports / Allocations Manager Panel */}
+      {activeAllocNode && (
+        <div
+          data-testid="node-port-manager"
+          className="bg-[#111827] border border-[#00F0FF]/40 rounded-xl p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-[#00F0FF]">
+                Ports / Allocations Manager — {activeAllocNode.name}
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Add a single port (e.g. <code className="font-mono text-slate-200">25565</code>) or
+                port range (e.g. <code className="font-mono text-slate-200">25565-25580</code>).{' '}
+                <span className="font-mono text-emerald-400">{freePortsCount} FREE</span> ·{' '}
+                <span className="font-mono text-amber-300">{usedPortsCount} IN USE</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAllocNode(null)}
+              className="p-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <form
+            onSubmit={handleGenerateAllocations}
+            className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+          >
+            <div>
+              <label htmlFor="gen-ip" className="block text-[11px] text-slate-400 mb-1">
+                Bind IP / Host
+              </label>
+              <input
+                id="gen-ip"
+                type="text"
+                required
+                value={allocIp}
+                onChange={(e) => setAllocIp(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F19] border border-slate-800 font-mono text-xs text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="gen-ports" className="block text-[11px] text-slate-400 mb-1">
+                Single Port or Range
+              </label>
+              <input
+                id="gen-ports"
+                type="text"
+                required
+                value={allocPortExpr}
+                onChange={(e) => setAllocPortExpr(e.target.value)}
+                placeholder="25565 or 25565-25580"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F19] border border-slate-800 font-mono text-xs text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="gen-alias" className="block text-[11px] text-slate-400 mb-1">
+                Subdomain / Alias
+              </label>
+              <input
+                id="gen-alias"
+                type="text"
+                value={allocAlias}
+                onChange={(e) => setAllocAlias(e.target.value)}
+                placeholder={activeAllocNode.subdomain || activeAllocNode.fqdn}
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F19] border border-slate-800 font-mono text-xs text-white"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={generatingAllocs}
+              className="px-4 py-2 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] cursor-pointer"
+            >
+              {generatingAllocs ? 'Adding...' : '+ Add Ports'}
+            </button>
+          </form>
+
+          {/* DNS Helper Reminder inside Port Manager */}
+          <div className="rounded-lg bg-[#0B1222] border border-slate-800 px-3.5 py-2.5 flex items-start gap-2 text-[11px] text-slate-400">
+            <Info className="w-3.5 h-3.5 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              Point your subdomain (e.g.,{' '}
+              <code className="font-mono text-slate-200">
+                {activeAllocNode.subdomain || 'node1.tigercloud.in'}
+              </code>
+              ) via Cloudflare DNS (A/CNAME record) to{' '}
+              <code className="font-mono text-slate-200">{activeAllocNode.fqdn}</code> (with
+              Proxy/Orange Cloud OFF for Minecraft TCP ports) so players can join directly using{' '}
+              <code className="font-mono text-[#00F0FF]">
+                {activeAllocNode.subdomain || 'node1.tigercloud.in'}:PORT
+              </code>
+              .
+            </span>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto border border-slate-800 rounded-lg">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#0B0F19] border-b border-slate-800 text-slate-400 sticky top-0">
+                <tr>
+                  <th className="px-3 py-2 font-medium">Port</th>
+                  <th className="px-3 py-2 font-medium">Player Join Address</th>
+                  <th className="px-3 py-2 font-medium">Status</th>
+                  <th className="px-3 py-2 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {allocList.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-3 py-6 text-center text-slate-500">
+                      No ports configured on this node yet. Add a port or range above.
+                    </td>
+                  </tr>
+                ) : (
+                  allocList.map((a) => {
+                    const joinHost = activeAllocNode.subdomain || a.alias || a.ip;
+                    return (
+                      <tr key={a.id} className="hover:bg-[#0B0F19]/50">
+                        <td className="px-3 py-2 font-mono text-white font-semibold">:{a.port}</td>
+                        <td className="px-3 py-2 font-mono text-[#00F0FF]">
+                          {joinHost}:{a.port}
+                        </td>
+                        <td className="px-3 py-2">
+                          {a.server_name ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 font-mono text-[11px] font-medium">
+                              IN USE ({a.server_name})
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[11px] font-medium">
+                              FREE
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {!a.server_id ? (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAllocation(a.id)}
+                              aria-label={`Remove ${a.ip}:${a.port}`}
+                              title="Delete unused port"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-500/10 border border-red-500/25 text-red-300 hover:bg-red-500/20 text-[11px] cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-600">Locked</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

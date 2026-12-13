@@ -35,7 +35,32 @@ export async function apiRequest<T>(
   return data as T;
 }
 
-export function getConsoleWsUrl(): string {
+export async function downloadAuthenticatedFile(
+  url: string,
+  token: string,
+  fallbackFilename: string
+): Promise<void> {
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new ApiError(err?.error || `Download failed (${res.status})`, res.status);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = fallbackFilename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+
+export function getConsoleWsUrl(serverId?: number): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws/console`;
+  return serverId
+    ? `${proto}//${window.location.host}/ws/console/${serverId}`
+    : `${proto}//${window.location.host}/ws/console`;
 }

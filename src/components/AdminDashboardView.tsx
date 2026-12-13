@@ -1,20 +1,40 @@
-import { useCallback, useEffect, useState } from 'react';
-import { HardDrive, PlusSquare, Server, Users } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  Globe2,
+  HardDrive,
+  Layers,
+  Server,
+  Settings,
+  Shield,
+  Users,
+} from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { formatMemoryMb } from '../lib/format';
-import { AdminOverview, EggPreset, NodeItem, ServerItem, User } from '../types';
+import {
+  AdminOverview,
+  LocationItem,
+  NestItem,
+  NodeItem,
+  ServerItem,
+  User,
+} from '../types';
+import { AdminLocationsSection } from './AdminLocationsSection';
+import { AdminNestsEggsSection } from './AdminNestsEggsSection';
 import { AdminNodesSection } from './AdminNodesSection';
+import { AdminOverviewSection } from './AdminOverviewSection';
 import { AdminServersSection } from './AdminServersSection';
+import { AdminSettingsSection } from './AdminSettingsSection';
 import { AdminUsersSection } from './AdminUsersSection';
+import { useToast } from './ToastProvider';
 
-export type AdminTab = 'users' | 'nodes' | 'servers';
+export type AdminTab = 'overview' | 'locations' | 'nodes' | 'nests' | 'servers' | 'users' | 'settings';
 
 interface AdminDashboardViewProps {
   token: string;
   currentUser: User;
   activeTab: AdminTab;
   onChangeTab: (tab: AdminTab) => void;
-  onSelectServer: (serverId: number) => void;
+  onSelectServer: (id: number) => void;
 }
 
 export function AdminDashboardView({
@@ -24,157 +44,137 @@ export function AdminDashboardView({
   onChangeTab,
   onSelectServer,
 }: AdminDashboardViewProps) {
+  const { notify } = useToast();
   const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [users, setUsers] = useState<User[]>([]);
+  const [locations, setLocations] = useState<LocationItem[]>([]);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
+  const [nests, setNests] = useState<NestItem[]>([]);
   const [servers, setServers] = useState<ServerItem[]>([]);
-  const [eggs, setEggs] = useState<EggPreset[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [ov, uRes, nRes, sRes, eRes] = await Promise.all([
-        apiRequest<AdminOverview>('/api/admin/overview', { token }),
-        apiRequest<{ users: User[] }>('/api/admin/users', { token }),
-        apiRequest<{ nodes: NodeItem[] }>('/api/admin/nodes', { token }),
-        apiRequest<{ servers: ServerItem[] }>('/api/admin/servers', { token }),
-        apiRequest<{ eggs: EggPreset[] }>('/api/eggs', { token }),
-      ]);
-      setOverview(ov);
-      setUsers(uRes.users);
-      setNodes(nRes.nodes);
-      setServers(sRes.servers);
-      setEggs(eRes.eggs);
-      setError(null);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to load admin data.');
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
+  const loadAll = useCallback(
+    async (silent = false) => {
+      try {
+        const [ov, loc, nd, ns, srv, usr] = await Promise.all([
+          apiRequest<AdminOverview>('/api/admin/overview', { token }),
+          apiRequest<{ locations: LocationItem[] }>('/api/admin/locations', { token }),
+          apiRequest<{ nodes: NodeItem[] }>('/api/admin/nodes', { token }),
+          apiRequest<{ nests: NestItem[] }>('/api/admin/nests', { token }),
+          apiRequest<{ servers: ServerItem[] }>('/api/admin/servers', { token }),
+          apiRequest<{ users: User[] }>('/api/admin/users', { token }),
+        ]);
+        setOverview(ov);
+        setLocations(loc.locations);
+        setNodes(nd.nodes);
+        setNests(ns.nests);
+        setServers(srv.servers);
+        setUsers(usr.users);
+      } catch (err: unknown) {
+        if (!silent) {
+          notify(err instanceof Error ? err.message : 'Unable to load admin data.', 'error');
+        }
+      }
+    },
+    [token, notify]
+  );
 
   useEffect(() => {
     loadAll();
+    const timer = window.setInterval(() => loadAll(true), 3000);
+    return () => window.clearInterval(timer);
   }, [loadAll]);
 
-  const tabs: Array<{ id: AdminTab; label: string; icon: typeof Users }> = [
-    { id: 'users', label: 'Users', icon: Users },
+  const tabs: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'overview', label: 'Overview', icon: Activity },
+    { id: 'locations', label: 'Locations', icon: Globe2 },
     { id: 'nodes', label: 'Nodes', icon: HardDrive },
-    { id: 'servers', label: 'Create Server', icon: PlusSquare },
+    { id: 'nests', label: 'Nests & Eggs', icon: Layers },
+    { id: 'servers', label: 'Servers', icon: Server },
+    { id: 'users', label: 'Users', icon: Users },
+    { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-bold text-white tracking-tight">
-          Admin Dashboard
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Manage panel accounts, configure VPS cluster nodes, and provision game server instances.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Shield className="w-5 h-5 text-[#FFD700]" aria-hidden="true" />
+            <h1 className="font-display text-2xl font-bold text-white tracking-tight">
+              Admin & Owner Control Center
+            </h1>
+          </div>
+          <p className="text-sm text-slate-400 mt-1">
+            Manage Docker nodes, container eggs, game servers, and user permissions.
+          </p>
+        </div>
       </div>
 
-      {/* Overview KPI Strip */}
-      {overview && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-xl bg-[#0D131F] border border-slate-800/90 p-4">
-            <div className="text-xs text-slate-400">Registered Users</div>
-            <div className="mt-1.5 font-mono tabular-nums text-2xl font-semibold text-white">
-              {overview.usersCount}
-            </div>
-          </div>
-          <div className="rounded-xl bg-[#0D131F] border border-slate-800/90 p-4">
-            <div className="text-xs text-slate-400">Active VPS Nodes</div>
-            <div className="mt-1.5 font-mono tabular-nums text-2xl font-semibold text-[#00F0FF]">
-              {overview.nodesCount}
-            </div>
-          </div>
-          <div className="rounded-xl bg-[#0D131F] border border-slate-800/90 p-4">
-            <div className="text-xs text-slate-400">Servers Online / Total</div>
-            <div className="mt-1.5 font-mono tabular-nums text-2xl font-semibold text-white">
-              <span className="text-emerald-400">{overview.onlineServers}</span>
-              <span className="text-slate-600 text-lg"> / {overview.serversCount}</span>
-            </div>
-          </div>
-          <div className="rounded-xl bg-[#0D131F] border border-slate-800/90 p-4">
-            <div className="text-xs text-slate-400">Cluster RAM Allocated</div>
-            <div className="mt-1.5 font-mono tabular-nums text-lg font-semibold text-white">
-              {formatMemoryMb(overview.allocatedRamMb)}{' '}
-              <span className="text-xs text-slate-500 font-normal">
-                / {formatMemoryMb(overview.totalRamMb)}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Admin section tabs */}
+      {/* Section tabs */}
       <div
         role="tablist"
-        aria-label="Admin sections"
-        className="flex items-center gap-1 border-b border-slate-800 overflow-x-auto"
+        aria-label="Admin control center sections"
+        className="flex items-center gap-1 border-b border-slate-800 overflow-x-auto pb-px"
       >
-        {tabs.map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          const active = activeTab === t.id;
           return (
             <button
-              key={tab.id}
+              key={t.id}
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => onChangeTab(tab.id)}
-              className={`inline-flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              onClick={() => onChangeTab(t.id)}
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'border-[#FFD700] text-[#FFD700]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon className="w-4 h-4" aria-hidden="true" />
-              {tab.label}
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{t.label}</span>
             </button>
           );
         })}
       </div>
 
-      {error && (
-        <div role="alert" className="px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/35 text-sm text-red-300">
-          {error}
-        </div>
+      {activeTab === 'overview' && <AdminOverviewSection overview={overview} />}
+      {activeTab === 'locations' && (
+        <AdminLocationsSection token={token} locations={locations} onRefresh={() => loadAll()} />
       )}
-
-      {loading ? (
-        <div className="rounded-xl bg-[#0D131F] border border-slate-800 p-10 text-center text-sm text-slate-400">
-          <Server className="w-6 h-6 text-slate-600 mx-auto mb-2 animate-pulse" aria-hidden="true" />
-          Loading cluster infrastructure...
-        </div>
-      ) : (
-        <>
-          {activeTab === 'users' && (
-            <AdminUsersSection
-              users={users}
-              currentUser={currentUser}
-              token={token}
-              onChanged={loadAll}
-            />
-          )}
-          {activeTab === 'nodes' && (
-            <AdminNodesSection nodes={nodes} token={token} onChanged={loadAll} />
-          )}
-          {activeTab === 'servers' && (
-            <AdminServersSection
-              users={users}
-              nodes={nodes}
-              servers={servers}
-              eggs={eggs}
-              token={token}
-              onChanged={loadAll}
-              onSelectServer={onSelectServer}
-            />
-          )}
-        </>
+      {activeTab === 'nodes' && (
+        <AdminNodesSection
+          token={token}
+          nodes={nodes}
+          locations={locations}
+          onRefresh={() => loadAll()}
+        />
       )}
+      {activeTab === 'nests' && (
+        <AdminNestsEggsSection token={token} nests={nests} onRefresh={() => loadAll()} />
+      )}
+      {activeTab === 'servers' && (
+        <AdminServersSection
+          token={token}
+          servers={servers}
+          users={users}
+          nodes={nodes}
+          nests={nests}
+          onRefresh={() => loadAll()}
+          onSelectServer={onSelectServer}
+          onGoCreateNode={() => onChangeTab('nodes')}
+        />
+      )}
+      {activeTab === 'users' && (
+        <AdminUsersSection
+          token={token}
+          currentUser={currentUser}
+          users={users}
+          onRefresh={() => loadAll()}
+        />
+      )}
+      {activeTab === 'settings' && <AdminSettingsSection token={token} />}
     </div>
   );
 }

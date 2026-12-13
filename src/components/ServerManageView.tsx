@@ -1,18 +1,32 @@
-import { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Archive,
   ArrowLeft,
-  FolderOpen,
-  Settings,
-  Sliders,
+  CalendarClock,
+  Check,
+  Copy,
+  Database,
+  FolderTree,
+  Layers,
+  Network,
+  Puzzle,
+  SlidersHorizontal,
   Terminal,
+  Users,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { formatEggLabel, formatMemoryMb } from '../lib/format';
-import { ServerItem, User } from '../types';
+import { ServerItem, SubuserPermission, User } from '../types';
+import { useToast } from './ToastProvider';
+import { ServerBackupsTab } from './ServerBackupsTab';
 import { ServerConsoleTab } from './ServerConsoleTab';
+import { ServerDatabasesTab } from './ServerDatabasesTab';
 import { ServerFilesTab } from './ServerFilesTab';
-import { ServerSettingsTab } from './ServerSettingsTab';
-import { ServerStartupTab } from './ServerStartupTab';
+import { ServerNetworkTab } from './ServerNetworkTab';
+import { ServerPluginsTab } from './ServerPluginsTab';
+import { ServerSchedulesTab } from './ServerSchedulesTab';
+import { ServerStartupSettingsTab } from './ServerStartupSettingsTab';
+import { ServerUsersTab } from './ServerUsersTab';
+import { ServerVersionsTab } from './ServerVersionsTab';
 
 interface ServerManageViewProps {
   serverId: number;
@@ -21,191 +35,202 @@ interface ServerManageViewProps {
   onBack: () => void;
 }
 
-type ManageTab = 'console' | 'files' | 'startup' | 'settings';
+type ServerTab =
+  | 'console'
+  | 'files'
+  | 'versions'
+  | 'plugins'
+  | 'databases'
+  | 'schedules'
+  | 'users'
+  | 'backups'
+  | 'network'
+  | 'startup';
 
 export function ServerManageView({ serverId, token, user, onBack }: ServerManageViewProps) {
+  const { notify } = useToast();
   const [server, setServer] = useState<ServerItem | null>(null);
-  const [activeTab, setActiveTab] = useState<ManageTab>('console');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ServerTab>('console');
+  const [copiedHeaderAddr, setCopiedHeaderAddr] = useState(false);
+
+  const fetchServer = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ server: ServerItem }>(`/api/servers/${serverId}`, { token });
+      setServer(res.server);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to load server.');
+    } finally {
+      setLoading(false);
+    }
+  }, [serverId, token]);
 
   useEffect(() => {
-    let mounted = true;
     setLoading(true);
-    apiRequest<{ server: ServerItem }>(`/api/servers/${serverId}`, { token })
-      .then((res) => {
-        if (!mounted) return;
-        setServer(res.server);
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (!mounted) return;
-        setError(err instanceof Error ? err.message : 'Unable to load server.');
-      })
-      .finally(() => {
-        if (mounted) setLoading(false);
-      });
+    setActiveTab('console');
+    fetchServer();
+  }, [fetchServer]);
 
-    return () => {
-      mounted = false;
-    };
-  }, [serverId, token]);
+  const hasPerm = (perm: SubuserPermission) => {
+    if (!server?.user_permissions) return true;
+    return server.user_permissions.includes(perm);
+  };
 
   if (loading) {
     return (
       <div className="space-y-4">
-        <div className="h-16 rounded-xl bg-[#0D131F] border border-slate-800/80 animate-pulse" />
-        <div className="h-[460px] rounded-xl bg-[#0D131F] border border-slate-800/80 animate-pulse" />
+        <div className="h-12 w-64 rounded-lg bg-[#111827] animate-pulse" />
+        <div className="h-[460px] rounded-xl bg-[#111827] border border-slate-800 animate-pulse" />
       </div>
     );
   }
 
   if (error || !server) {
     return (
-      <div className="rounded-xl bg-[#0D131F] border border-slate-800 p-8 text-center space-y-4">
-        <p className="text-sm text-red-300">{error ?? 'Server not found.'}</p>
+      <div className="rounded-xl bg-[#111827] border border-red-500/35 p-8 space-y-4">
+        <h2 className="font-display text-lg font-semibold text-white">Server Unavailable</h2>
+        <p className="text-sm text-red-300">{error || 'Could not load server details.'}</p>
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#131C2E] border border-slate-700 text-xs font-medium text-slate-200 hover:border-[#00F0FF] cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1A2438] border border-slate-700 text-xs font-medium text-slate-200 hover:border-[#00F0FF] cursor-pointer"
         >
-          <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+          <ArrowLeft className="w-4 h-4" />
           Back to Servers
         </button>
       </div>
     );
   }
 
-  const tabs: Array<{ id: ManageTab; label: string; icon: typeof Terminal }> = [
-    { id: 'console', label: 'Console', icon: Terminal },
-    { id: 'files', label: 'File Manager', icon: FolderOpen },
-    { id: 'startup', label: 'Startup', icon: Sliders },
-    { id: 'settings', label: 'Settings', icon: Settings },
+  const tabs: Array<{
+    id: ServerTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    perm: SubuserPermission;
+  }> = [
+    { id: 'console', label: 'Console', icon: Terminal, perm: 'console.read' },
+    { id: 'files', label: 'Files', icon: FolderTree, perm: 'files.read' },
+    { id: 'versions', label: 'Versions', icon: Layers, perm: 'files.write' },
+    { id: 'plugins', label: 'Plugins', icon: Puzzle, perm: 'files.write' },
+    { id: 'databases', label: 'Databases', icon: Database, perm: 'database.manage' },
+    { id: 'schedules', label: 'Schedules', icon: CalendarClock, perm: 'schedule.manage' },
+    { id: 'users', label: 'Users', icon: Users, perm: 'subuser.manage' },
+    { id: 'backups', label: 'Backups', icon: Archive, perm: 'backup.manage' },
+    { id: 'network', label: 'Network & Tunnels', icon: Network, perm: 'network.manage' },
+    { id: 'startup', label: 'Startup & Settings', icon: SlidersHorizontal, perm: 'startup.edit' },
   ];
 
-  const isOnline = server.status === 'online';
-  const isTransitioning = server.status === 'starting' || server.status === 'stopping';
+  const visibleTabs = tabs.filter((t) => hasPerm(t.perm));
 
   return (
-    <div className="space-y-5">
-      {/* Header strip */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back to Server List"
-              className="p-1.5 rounded-lg bg-[#0D131F] border border-slate-800 text-slate-400 hover:text-white hover:border-slate-700 transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            </button>
-            <h1 className="font-display text-2xl font-bold text-white tracking-tight">
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-[#00F0FF] mb-2 cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            All Servers
+          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="font-display text-2xl font-bold text-white tracking-tight truncate">
               {server.name}
             </h1>
-            <span
-              data-testid="server-live-status"
-              className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap ${
-                isOnline
-                  ? 'text-emerald-400'
-                  : isTransitioning
-                    ? 'text-amber-400'
-                    : 'text-slate-400'
-              }`}
+            <button
+              type="button"
+              onClick={async () => {
+                const addr = server.join_address || `${server.ip_address}:${server.port}`;
+                try {
+                  await navigator.clipboard.writeText(addr);
+                  setCopiedHeaderAddr(true);
+                  notify(`Copied ${addr}`, 'success');
+                  window.setTimeout(() => setCopiedHeaderAddr(false), 1800);
+                } catch {
+                  // ignore
+                }
+              }}
+              title="Copy server join address"
+              className="inline-flex items-center gap-1.5 font-mono text-xs text-[#00F0FF] bg-[#111827] border border-slate-800 hover:border-[#00F0FF] px-2.5 py-1 rounded transition-colors cursor-pointer"
             >
-              <span
-                aria-hidden="true"
-                className={`w-2 h-2 rounded-full ${
-                  isOnline
-                    ? 'bg-emerald-400'
-                    : isTransitioning
-                      ? 'bg-amber-400'
-                      : 'bg-slate-600'
-                }`}
-              />
-              {server.status === 'online'
-                ? 'Online'
-                : server.status === 'starting'
-                  ? 'Starting'
-                  : server.status === 'stopping'
-                    ? 'Stopping'
-                    : 'Offline'}
-            </span>
+              <span>{server.join_address || `${server.ip_address}:${server.port}`}</span>
+              {copiedHeaderAddr ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-slate-400" />
+              )}
+            </button>
           </div>
-
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400 pl-10">
-            <span className="font-mono text-slate-300">
-              {server.ip_address}:{server.port}
-            </span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span>{formatEggLabel(server.egg)}</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="font-mono tabular-nums">
-              {formatMemoryMb(server.memory_mb)} RAM / {server.cpu_percent}% CPU
-            </span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span>{server.node_name}</span>
-          </div>
+          <p className="text-xs text-slate-400 mt-1">
+            {server.node_name ?? `Node #${server.node_id}`} · {server.egg_name ?? server.egg} ·{' '}
+            {(server.memory_mb / 1024).toFixed(1)} GiB RAM · {server.cpu_percent}% CPU
+          </p>
         </div>
       </div>
 
-      {/* Tab navigation */}
+      {/* 10-Tab Navigation Strip */}
       <div
         role="tablist"
-        aria-label="Server management sections"
-        className="flex items-center gap-1 border-b border-slate-800 overflow-x-auto"
+        aria-label="Server management tabs"
+        className="flex items-center gap-1 border-b border-slate-800 overflow-x-auto pb-px"
       >
-        {tabs.map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
+        {visibleTabs.map((t) => {
+          const Icon = t.icon;
+          const active = activeTab === t.id;
           return (
             <button
-              key={tab.id}
+              key={t.id}
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              onClick={() => setActiveTab(t.id)}
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'border-[#00F0FF] text-[#00F0FF]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon className="w-4 h-4" aria-hidden="true" />
-              {tab.label}
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{t.label}</span>
             </button>
           );
         })}
       </div>
 
-      {/* Active panel */}
-      <div>
-        {activeTab === 'console' && (
-          <ServerConsoleTab
-            server={server}
-            token={token}
-            onStatusChange={(nextStatus) =>
-              setServer((prev) => (prev ? { ...prev, status: nextStatus } : prev))
-            }
-          />
-        )}
-        {activeTab === 'files' && <ServerFilesTab serverId={server.id} token={token} />}
-        {activeTab === 'startup' && (
-          <ServerStartupTab
-            server={server}
-            token={token}
-            onUpdated={(updated) => setServer((prev) => (prev ? { ...prev, ...updated } : updated))}
-          />
-        )}
-        {activeTab === 'settings' && (
-          <ServerSettingsTab
-            server={server}
-            user={user}
-            token={token}
-            onUpdated={(updated) => setServer((prev) => (prev ? { ...prev, ...updated } : updated))}
-          />
-        )}
-      </div>
+      {/* Active Tab Content */}
+      {activeTab === 'console' && (
+        <ServerConsoleTab
+          server={server}
+          token={token}
+          onStatusChange={(nextStatus) =>
+            setServer((prev) => (prev ? { ...prev, status: nextStatus } : prev))
+          }
+        />
+      )}
+      {activeTab === 'files' && <ServerFilesTab server={server} token={token} />}
+      {activeTab === 'versions' && (
+        <ServerVersionsTab server={server} token={token} onServerUpdated={fetchServer} />
+      )}
+      {activeTab === 'plugins' && <ServerPluginsTab server={server} token={token} />}
+      {activeTab === 'databases' && <ServerDatabasesTab server={server} token={token} />}
+      {activeTab === 'schedules' && <ServerSchedulesTab server={server} token={token} />}
+      {activeTab === 'users' && <ServerUsersTab server={server} token={token} />}
+      {activeTab === 'backups' && <ServerBackupsTab server={server} token={token} />}
+      {activeTab === 'network' && (
+        <ServerNetworkTab server={server} token={token} onServerUpdated={fetchServer} />
+      )}
+      {activeTab === 'startup' && (
+        <ServerStartupSettingsTab
+          server={server}
+          user={user}
+          token={token}
+          onUpdated={(updated) => setServer((prev) => (prev ? { ...prev, ...updated } : updated))}
+        />
+      )}
     </div>
   );
 }
