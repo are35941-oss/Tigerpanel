@@ -948,15 +948,36 @@ export function AdminNodesSection({
                     </div>
 
                     {isOnline && n.daemonStatus ? (
-                      <div className="text-[11px] font-mono text-emerald-300/90 flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
-                        <span>Host: {n.daemonStatus.hostname}</span>
+                      <div className="mt-1.5 rounded-lg bg-[#08101E] border border-emerald-500/20 px-3 py-2 text-[11px] font-mono text-emerald-300/90 flex flex-wrap gap-x-4 gap-y-1.5">
+                        <span>Host: <span className="text-white">{n.daemonStatus.hostname}</span></span>
                         <span>
-                          Docker: {n.daemonStatus.dockerAvailable ? 'Connected' : 'Unavailable'}
+                          CPU: <span className="text-white">{n.daemonStatus.cpuCount} Cores</span>{' '}
+                          <span className="text-[#00F0FF]">
+                            ({(n.daemonStatus.cpuLoadPercent ?? 0).toFixed(1)}% load)
+                          </span>
                         </span>
                         <span>
-                          Host RAM: {n.daemonStatus.memUsedMb} / {n.daemonStatus.memTotalMb} MB
+                          Live RAM:{' '}
+                          <span className="text-white">
+                            {n.daemonStatus.memUsedMb} / {n.daemonStatus.memTotalMb} MB
+                          </span>{' '}
+                          <span className="text-slate-400">
+                            ({n.daemonStatus.memFreeMb ?? Math.max(0, n.daemonStatus.memTotalMb - n.daemonStatus.memUsedMb)} MB free)
+                          </span>
                         </span>
-                        <span>Containers: {n.daemonStatus.runningContainers}</span>
+                        <span>
+                          Live Disk:{' '}
+                          <span className="text-white">
+                            {n.daemonStatus.diskUsedMb ?? 0} / {n.daemonStatus.diskTotalMb ?? n.disk_mb} MB
+                          </span>{' '}
+                          <span className="text-slate-400">
+                            ({n.daemonStatus.diskFreeMb ?? Math.max(0, (n.daemonStatus.diskTotalMb ?? n.disk_mb) - (n.daemonStatus.diskUsedMb ?? 0))} MB free)
+                          </span>
+                        </span>
+                        <span>
+                          Docker: <span className={n.daemonStatus.dockerAvailable ? 'text-emerald-300' : 'text-amber-300'}>{n.daemonStatus.dockerAvailable ? 'Connected' : 'Unavailable'}</span>
+                        </span>
+                        <span>Containers: <span className="text-white">{n.daemonStatus.runningContainers}</span></span>
                         {n.daemonStatus.cloudflaredError && (
                           <span className="text-amber-300">
                             CF: {n.daemonStatus.cloudflaredError}

@@ -19,13 +19,15 @@ import {
   DbNode,
   DbServer,
   DbUser,
+  generateDaemonToken,
   getPanelSetting,
   getServerBackupsDir,
   getServerFilesDir,
   setPanelSetting,
 } from './db';
 import { DaemonAgentHandle, startDaemonAgent } from './daemon';
-import { DEFAULT_DAEMON_PORT, hashApiKey, hasServerPermission, safeTokenEqual } from './security';
+import { DEFAULT_DAEMON_PORT, hashApiKey, hasServerPermission, safeTokenEqual, validateFqdn } from './security';
+import { getHostHardwareSpecs, upsertEnvFileVars } from './systemSpecs';
 
 export interface ConsoleLogEntry {
   id: string;
@@ -43,8 +45,14 @@ export interface ConnectedDaemon {
   dockerAvailable: boolean;
   dockerVersion: string;
   cpuCount: number;
+  cpuLoadPercent: number;
+  loadAvg1m: number;
   memTotalMb: number;
+  memFreeMb: number;
   memUsedMb: number;
+  diskTotalMb: number;
+  diskFreeMb: number;
+  diskUsedMb: number;
   runningContainers: number;
   connectedAt: number;
   lastHeartbeatAt: number;
@@ -132,6 +140,131 @@ export class ServerRuntimeManager {
 
   public getLocalDaemonNodeId(): number | null {
     return this.localDaemonNodeId;
+  }
+
+  public ensureAutoLocalNode(mode = 'panel'): DbNode | null {
+    const autoFlag = String(process.env.AUTO_LOCAL_NODE ?? '').trim().toLowerCase();
+    const explicitlyDisabled = autoFlag === 'false' || autoFlag === '0';
+    const explicitlyEnabled = autoFlag === 'true' || autoFlag === '1' || mode === 'both';
+
+    const existingCount = (db.prepare('SELECT COUNT(*) AS c FROM nodes').get() as { c: number }).c;
+    if (existingCount > 0 && !explicitlyEnabled) {
+      return null;
+    }
+    if (existingCount === 0 && explicitlyDisabled) {
+      return null;
+    }
+
+    const specs = getHostHardwareSpecs();
+    const totalRamMb = Math.max(512, specs.memTotalMb || 2048);
+    const totalDiskMb = Math.max(1024, specs.diskTotalMb || 20480);
+    const rawVpsIp = String(process.env.VPS_IP ?? '').trim().toLowerCase();
+    const fqdn = validateFqdn(rawVpsIp) ? rawVpsIp : '127.0.0.1';
+    const nodeName = String(process.env.PRIMARY_NODE_NAME ?? '').trim() || 'Primary-VPS-Node';
+    const parsedDaemonPort = Number(process.env.DAEMON_PORT || DEFAULT_DAEMON_PORT);
+    const daemonPort =
+      Number.isInteger(parsedDaemonPort) && (parsedDaemonPort === 1020 || (parsedDaemonPort >= 1024 && parsedDaemonPort <= 65535))
+        ? parsedDaemonPort
+        : DEFAULT_DAEMON_PORT;
+
+    // If AUTO_LOCAL_NODE=true / MODE=both and a primary node already exists, sync its hardware specs & reuse it
+    if (existingCount > 0) {
+      const savedLocalId = Number(getPanelSetting('local_daemon_node_id'));
+      const envToken = String(process.env.NODE_TOKEN ?? '').trim();
+      let existingNode: DbNode | undefined;
+      if (Number.isInteger(savedLocalId) && savedLocalId > 0) {
+        existingNode = db.prepare('SELECT * FROM nodes WHERE id = ?').get(savedLocalId) as DbNode | undefined;
+      }
+      if (!existingNode && envToken) {
+        const allNodes = db.prepare('SELECT * FROM nodes').all() as DbNode[];
+        existingNode = allNodes.find((n) => safeTokenEqual(n.daemon_token, envToken));
+      }
+      if (!existingNode) {
+        existingNode = db
+          .prepare('SELECT * FROM nodes WHERE name = ? OR fqdn = ? ORDER BY id ASC LIMIT 1')
+          .get(nodeName, fqdn) as DbNode | undefined;
+      }
+      if (!existingNode) {
+        existingNode = db.prepare('SELECT * FROM nodes ORDER BY id ASC LIMIT 1').get() as DbNode | undefined;
+      }
+      if (existingNode) {
+        db.prepare('UPDATE nodes SET memory_mb = ?, disk_mb = ?, daemon_port = ? WHERE id = ?').run(
+          totalRamMb,
+          totalDiskMb,
+          daemonPort,
+          existingNode.id
+        );
+        const refreshed = db.prepare('SELECT * FROM nodes WHERE id = ?').get(existingNode.id) as DbNode;
+        this.persistLocalNodeEnv(refreshed.daemon_token, daemonPort, fqdn, explicitlyEnabled);
+        return refreshed;
+      }
+    }
+
+    const token = generateDaemonToken();
+    const description = `Auto-detected VPS Node (${specs.cpuCount} vCPU · ${totalRamMb} MB RAM · ${totalDiskMb} MB Disk · ${specs.hostname})`;
+    const insertInfo = db
+      .prepare(
+        `INSERT INTO nodes (
+          name, location_id, location, fqdn, subdomain, cloudflared_token, scheme,
+          memory_mb, memory_overallocate, disk_mb, disk_overallocate,
+          daemon_port, sftp_port, daemon_token, description
+        ) VALUES (?, NULL, ?, ?, '', '', 'http', ?, 0, ?, 0, ?, 2022, ?, ?)`
+      )
+      .run(nodeName, 'Primary VPS', fqdn, totalRamMb, totalDiskMb, daemonPort, token, description);
+
+    const nodeId = Number(insertInfo.lastInsertRowid);
+
+    // Pre-populate default game server port pool (25565-25600)
+    const allocStmt = db.prepare(
+      'INSERT OR IGNORE INTO node_allocations (node_id, ip, port, alias) VALUES (?, ?, ?, ?)'
+    );
+    const seedPorts = db.transaction(() => {
+      for (let port = 25565; port <= 25600; port += 1) {
+        allocStmt.run(nodeId, fqdn, port, fqdn);
+      }
+    });
+    seedPorts();
+
+    setPanelSetting('local_daemon_node_id', String(nodeId));
+    this.persistLocalNodeEnv(token, daemonPort, fqdn, explicitlyEnabled);
+
+    const created = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as DbNode;
+    console.log(
+      `[TigerCloud Panel] Auto-created Primary Local Node "${created.name}" (#${created.id}, ${fqdn}:${daemonPort}, ${specs.cpuCount} vCPU, ${totalRamMb} MB RAM, ${totalDiskMb} MB Disk, Ports 25565-25600).`
+    );
+    return created;
+  }
+
+  private persistLocalNodeEnv(nodeToken: string, daemonPort: number, vpsIp: string, forceWrite: boolean) {
+    const localEnvPath = path.resolve(process.cwd(), '.env');
+    const shouldWriteLocal = forceWrite || fs.existsSync(localEnvPath);
+    if (shouldWriteLocal) {
+      upsertEnvFileVars(localEnvPath, {
+        NODE_TOKEN: nodeToken,
+        DAEMON_PORT: String(daemonPort),
+        VPS_IP: vpsIp,
+      });
+    }
+    if (fs.existsSync('/opt/tigercloud')) {
+      upsertEnvFileVars('/opt/tigercloud/.env', {
+        NODE_TOKEN: nodeToken,
+        DAEMON_PORT: String(daemonPort),
+        VPS_IP: vpsIp,
+      });
+    }
+  }
+
+  public async bootstrapLocalNodeOnStartup(mode = 'panel') {
+    const autoNode = this.ensureAutoLocalNode(mode);
+    const autoFlag = String(process.env.AUTO_LOCAL_NODE ?? '').trim().toLowerCase();
+    const shouldConnectAuto = autoFlag === 'true' || autoFlag === '1' || mode === 'both';
+
+    if (autoNode && (shouldConnectAuto || autoFlag !== 'false')) {
+      await this.startLocalDaemonForNode(autoNode.id);
+      return;
+    }
+
+    await this.autoStartSavedLocalDaemon();
   }
 
   public async autoStartSavedLocalDaemon() {
@@ -242,8 +375,14 @@ export class ServerRuntimeManager {
         hostname: null,
         dockerAvailable: false,
         cpuCount: 0,
+        cpuLoadPercent: 0,
+        loadAvg1m: 0,
         memTotalMb: 0,
+        memFreeMb: 0,
         memUsedMb: 0,
+        diskTotalMb: 0,
+        diskFreeMb: 0,
+        diskUsedMb: 0,
         runningContainers: 0,
         agentVersion: null,
         cloudflaredActive: false,
@@ -259,8 +398,14 @@ export class ServerRuntimeManager {
       hostname: d.hostname,
       dockerAvailable: d.dockerAvailable,
       cpuCount: d.cpuCount,
+      cpuLoadPercent: d.cpuLoadPercent,
+      loadAvg1m: d.loadAvg1m,
       memTotalMb: d.memTotalMb,
+      memFreeMb: d.memFreeMb,
       memUsedMb: d.memUsedMb,
+      diskTotalMb: d.diskTotalMb,
+      diskFreeMb: d.diskFreeMb,
+      diskUsedMb: d.diskUsedMb,
       runningContainers: d.runningContainers,
       agentVersion: d.agentVersion,
       cloudflaredActive: d.cloudflaredActive,
@@ -577,6 +722,13 @@ export class ServerRuntimeManager {
       ? (cfStatusStr as CloudflaredState)
       : 'inactive';
 
+    const memTotalMb = Math.max(0, Math.floor(Number(msg.memTotalMb ?? 0)));
+    const memFreeMb = Math.max(0, Math.floor(Number(msg.memFreeMb ?? Math.max(0, memTotalMb - Number(msg.memUsedMb ?? 0)))));
+    const memUsedMb = Math.max(0, Math.floor(Number(msg.memUsedMb ?? Math.max(0, memTotalMb - memFreeMb))));
+    const diskTotalMb = Math.max(0, Math.floor(Number(msg.diskTotalMb ?? 0)));
+    const diskFreeMb = Math.max(0, Math.floor(Number(msg.diskFreeMb ?? Math.max(0, diskTotalMb - Number(msg.diskUsedMb ?? 0)))));
+    const diskUsedMb = Math.max(0, Math.floor(Number(msg.diskUsedMb ?? Math.max(0, diskTotalMb - diskFreeMb))));
+
     this.connectedDaemons.set(matchedNode.id, {
       nodeId: matchedNode.id,
       nodeName: matchedNode.name,
@@ -585,20 +737,34 @@ export class ServerRuntimeManager {
       osPlatform: String(msg.osPlatform ?? 'linux'),
       dockerAvailable: Boolean(msg.dockerAvailable),
       dockerVersion: String(msg.dockerVersion ?? ''),
-      cpuCount: Number(msg.cpuCount ?? 0),
-      memTotalMb: Number(msg.memTotalMb ?? 0),
-      memUsedMb: Number(msg.memUsedMb ?? 0),
+      cpuCount: Math.max(0, Number(msg.cpuCount ?? 0)),
+      cpuLoadPercent: Math.max(0, Number(msg.cpuLoadPercent ?? 0)),
+      loadAvg1m: Math.max(0, Number(msg.loadAvg1m ?? 0)),
+      memTotalMb,
+      memFreeMb,
+      memUsedMb,
+      diskTotalMb,
+      diskFreeMb,
+      diskUsedMb,
       runningContainers: Number(msg.runningContainers ?? 0),
       connectedAt: now,
       lastHeartbeatAt: now,
-      agentVersion: String(msg.agentVersion ?? '2.2.0'),
+      agentVersion: String(msg.agentVersion ?? '2.3.0'),
       cloudflaredActive: Boolean(cfRaw.active),
       cloudflaredStatus: cfState,
       cloudflaredBinaryInstalled: Boolean(cfRaw.binaryInstalled),
       cloudflaredError: typeof cfRaw.errorMessage === 'string' ? cfRaw.errorMessage : null,
     });
 
-    db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(matchedNode.id);
+    if (memTotalMb >= 512 && diskTotalMb >= 1024) {
+      db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
+        memTotalMb,
+        diskTotalMb,
+        matchedNode.id
+      );
+    } else {
+      db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(matchedNode.id);
+    }
 
     ws.send(
       JSON.stringify({
@@ -638,11 +804,35 @@ export class ServerRuntimeManager {
     if (msg.type === 'heartbeat') {
       daemon.lastHeartbeatAt = Date.now();
       daemon.dockerAvailable = Boolean(msg.dockerAvailable ?? daemon.dockerAvailable);
-      daemon.memUsedMb = Number(msg.memUsedMb ?? daemon.memUsedMb);
-      daemon.memTotalMb = Number(msg.memTotalMb ?? daemon.memTotalMb);
+      if (msg.cpuCount !== undefined) daemon.cpuCount = Math.max(0, Number(msg.cpuCount));
+      if (msg.cpuLoadPercent !== undefined) daemon.cpuLoadPercent = Math.max(0, Number(msg.cpuLoadPercent));
+      if (msg.loadAvg1m !== undefined) daemon.loadAvg1m = Math.max(0, Number(msg.loadAvg1m));
+      if (msg.memTotalMb !== undefined) daemon.memTotalMb = Math.max(0, Math.floor(Number(msg.memTotalMb)));
+      if (msg.memFreeMb !== undefined) daemon.memFreeMb = Math.max(0, Math.floor(Number(msg.memFreeMb)));
+      if (msg.memUsedMb !== undefined) {
+        daemon.memUsedMb = Math.max(0, Math.floor(Number(msg.memUsedMb)));
+      } else if (daemon.memTotalMb > 0) {
+        daemon.memUsedMb = Math.max(0, daemon.memTotalMb - daemon.memFreeMb);
+      }
+      if (msg.diskTotalMb !== undefined) daemon.diskTotalMb = Math.max(0, Math.floor(Number(msg.diskTotalMb)));
+      if (msg.diskFreeMb !== undefined) daemon.diskFreeMb = Math.max(0, Math.floor(Number(msg.diskFreeMb)));
+      if (msg.diskUsedMb !== undefined) {
+        daemon.diskUsedMb = Math.max(0, Math.floor(Number(msg.diskUsedMb)));
+      } else if (daemon.diskTotalMb > 0) {
+        daemon.diskUsedMb = Math.max(0, daemon.diskTotalMb - daemon.diskFreeMb);
+      }
       daemon.runningContainers = Number(msg.runningContainers ?? daemon.runningContainers);
       applyCloudflaredPayload(msg.cloudflared);
-      db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(nodeId);
+
+      if (daemon.memTotalMb >= 512 && daemon.diskTotalMb >= 1024) {
+        db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
+          daemon.memTotalMb,
+          daemon.diskTotalMb,
+          nodeId
+        );
+      } else {
+        db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(nodeId);
+      }
       return;
     }
 

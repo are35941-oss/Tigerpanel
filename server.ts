@@ -55,12 +55,14 @@ async function startPanelServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[TigerCloud Panel] Mode=panel listening on http://0.0.0.0:${PORT} (Engine: ${runtime.getEngineInfo().mode})`
+      `[TigerCloud Panel] Mode=${MODE} listening on http://0.0.0.0:${PORT} (Engine: ${runtime.getEngineInfo().mode})`
     );
     runtime.setPanelListenPort(PORT);
-    runtime.autoStartSavedLocalDaemon().catch((err) => {
-      console.warn('[TigerCloud Panel] Auto-start local daemon warning:', err);
-    });
+    runtime
+      .bootstrapLocalNodeOnStartup(MODE)
+      .catch((err) => {
+        console.warn('[TigerCloud Panel] Local node bootstrap warning:', err);
+      });
   });
 
   const handleShutdown = () => {

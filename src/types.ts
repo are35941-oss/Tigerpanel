@@ -94,8 +94,14 @@ export interface NodeDaemonStatus {
   hostname: string | null;
   dockerAvailable: boolean;
   cpuCount: number;
+  cpuLoadPercent?: number;
+  loadAvg1m?: number;
   memTotalMb: number;
+  memFreeMb?: number;
   memUsedMb: number;
+  diskTotalMb?: number;
+  diskFreeMb?: number;
+  diskUsedMb?: number;
   runningContainers: number;
   agentVersion: string | null;
   cloudflaredActive?: boolean;

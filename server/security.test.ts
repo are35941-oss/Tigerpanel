@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createTarGzArchive, extractArchiveSafely } from './archive';
+import { getHostHardwareSpecs, parseDfMegabytesOutput, upsertEnvFileVars } from './systemSpecs';
 import {
   buildStartupCommand,
   canDeleteUser,
@@ -233,6 +234,35 @@ test('subdomain validation, Cloudflared token safety, masking, and join_address 
     computeNodeEndpointUrl('https', '', '123.45.67.89', null),
     'https://123.45.67.89:1020'
   );
+});
+
+test('VPS hardware specs detection parses df -m / output, reads real host RAM/Disk/CPU, and safely updates .env', () => {
+  const sampleDf = [
+    'Filesystem     1M-blocks  Used Available Use% Mounted on',
+    '/dev/vda1          50000 12345     37655  25% /',
+  ].join('\n');
+  const parsed = parseDfMegabytesOutput(sampleDf);
+  assert.deepEqual(parsed, { diskTotalMb: 50000, diskUsedMb: 12345, diskFreeMb: 37655 });
+
+  const specs = getHostHardwareSpecs();
+  assert.ok(specs.cpuCount >= 1);
+  assert.ok(specs.memTotalMb >= 128);
+  assert.ok(specs.diskTotalMb > 0);
+  assert.ok(specs.memFreeMb >= 0 && specs.memUsedMb >= 0);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-env-test-'));
+  try {
+    const envPath = path.join(tmpDir, '.env');
+    fs.writeFileSync(envPath, 'MODE=both\nPORT=3000\n', 'utf8');
+    const ok = upsertEnvFileVars(envPath, { NODE_TOKEN: 'tc_node_abc123', DAEMON_PORT: '1020' });
+    assert.equal(ok, true);
+    const updated = fs.readFileSync(envPath, 'utf8');
+    assert.ok(updated.includes('MODE=both'));
+    assert.ok(updated.includes('NODE_TOKEN="tc_node_abc123"'));
+    assert.ok(updated.includes('DAEMON_PORT="1020"'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

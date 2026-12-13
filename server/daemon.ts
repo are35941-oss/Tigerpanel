@@ -9,6 +9,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { calculateDirectorySizeBytes } from './archive';
 import { CloudflaredManager } from './cloudflared';
 import { DEFAULT_DAEMON_PORT, resolveSafeServerPath, safeTokenEqual } from './security';
+import { getHostHardwareSpecs } from './systemSpecs';
 
 export interface DaemonConfig {
   panelUrl: string;
@@ -43,6 +44,7 @@ function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfig {
     : ([
         process.env.DAEMON_ENV_FILE,
         path.resolve(process.cwd(), '.env.daemon'),
+        path.resolve(process.cwd(), '.env'),
         '/opt/tigercloud/.env',
         '/etc/tigercloud/.env.daemon',
       ].filter(Boolean) as string[]);
@@ -318,22 +320,27 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
         sock.close();
         return;
       }
-      const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
-      const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+      const specs = getHostHardwareSpecs();
       const cf = cloudflared.getStatus();
       sock.send(
         JSON.stringify({
           type: 'daemon_auth',
           token: config.nodeToken,
-          hostname: os.hostname(),
-          osPlatform: `${os.platform()} ${os.release()}`,
+          hostname: specs.hostname,
+          osPlatform: specs.osPlatform,
           dockerAvailable,
           dockerVersion,
-          cpuCount: os.cpus().length,
-          memTotalMb: totalMemMb,
-          memUsedMb: totalMemMb - freeMemMb,
+          cpuCount: specs.cpuCount,
+          cpuLoadPercent: specs.cpuLoadPercent,
+          loadAvg1m: specs.loadAvg1m,
+          memTotalMb: specs.memTotalMb,
+          memFreeMb: specs.memFreeMb,
+          memUsedMb: specs.memUsedMb,
+          diskTotalMb: specs.diskTotalMb,
+          diskFreeMb: specs.diskFreeMb,
+          diskUsedMb: specs.diskUsedMb,
           runningContainers: managed.size,
-          agentVersion: '2.2.0',
+          agentVersion: '2.3.0',
           cloudflared: {
             active: cf.active,
             status: cf.status,
@@ -387,16 +394,22 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
 
   connectToPanel();
 
-  // Fast heartbeat every 3s so Admin Panel reflects LIVE / ONLINE status within 3 seconds
+  // Fast heartbeat every 3s so Admin Panel reflects exact live RAM, Disk & CPU hardware capacity
   const heartbeatTimer = setInterval(() => {
-    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
-    const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+    const specs = getHostHardwareSpecs();
     const cf = cloudflared.getStatus();
     sendToPanel({
       type: 'heartbeat',
       dockerAvailable,
-      memTotalMb: totalMemMb,
-      memUsedMb: totalMemMb - freeMemMb,
+      cpuCount: specs.cpuCount,
+      cpuLoadPercent: specs.cpuLoadPercent,
+      loadAvg1m: specs.loadAvg1m,
+      memTotalMb: specs.memTotalMb,
+      memFreeMb: specs.memFreeMb,
+      memUsedMb: specs.memUsedMb,
+      diskTotalMb: specs.diskTotalMb,
+      diskFreeMb: specs.diskFreeMb,
+      diskUsedMb: specs.diskUsedMb,
       runningContainers: managed.size,
       cloudflared: {
         active: cf.active,
@@ -463,16 +476,28 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
 
   app.get('/health', (_req, res) => {
     const cf = cloudflared.getStatus();
+    const specs = getHostHardwareSpecs();
     res.json({
       status: 'ok',
       mode: 'daemon',
       daemonPort: config.daemonPort,
-      hostname: os.hostname(),
+      hostname: specs.hostname,
       dockerAvailable,
       dockerVersion,
       volumesDir: config.volumesDir,
       runningContainers: managed.size,
       panelConnected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+      hardware: {
+        cpuCount: specs.cpuCount,
+        cpuLoadPercent: specs.cpuLoadPercent,
+        loadAvg1m: specs.loadAvg1m,
+        memTotalMb: specs.memTotalMb,
+        memFreeMb: specs.memFreeMb,
+        memUsedMb: specs.memUsedMb,
+        diskTotalMb: specs.diskTotalMb,
+        diskFreeMb: specs.diskFreeMb,
+        diskUsedMb: specs.diskUsedMb,
+      },
       cloudflared: {
         active: cf.active,
         status: cf.status,
