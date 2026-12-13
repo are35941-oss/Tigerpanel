@@ -2,20 +2,27 @@ import Docker from 'dockerode';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { calculateDirectorySizeBytes } from './archive';
 import { CloudflaredManager } from './cloudflared';
-import { resolveSafeServerPath, safeTokenEqual } from './security';
+import { DEFAULT_DAEMON_PORT, resolveSafeServerPath, safeTokenEqual } from './security';
 
-interface DaemonConfig {
+export interface DaemonConfig {
   panelUrl: string;
   nodeToken: string;
   daemonPort: number;
   volumesDir: string;
   dockerSocket: string;
   cloudflaredToken: string;
+}
+
+export interface DaemonAgentHandle {
+  port: number;
+  nodeToken: string;
+  stop: () => Promise<void>;
 }
 
 interface ManagedContainer {
@@ -29,13 +36,16 @@ interface ManagedContainer {
   lastNet?: { ts: number; rx: number; tx: number };
 }
 
-function loadDaemonConfig(): DaemonConfig {
-  // Automatically load .env.daemon (saved by setup.sh --daemon) without any manual config.yml
-  const envCandidates = [
-    process.env.DAEMON_ENV_FILE,
-    path.resolve(process.cwd(), '.env.daemon'),
-    '/etc/tigercloud/.env.daemon',
-  ].filter(Boolean) as string[];
+function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfig {
+  // Automatically load .env / .env.daemon (saved by setup.sh --daemon) without any manual config.yml
+  const envCandidates = overrides?.panelUrl && overrides?.nodeToken
+    ? []
+    : ([
+        process.env.DAEMON_ENV_FILE,
+        path.resolve(process.cwd(), '.env.daemon'),
+        '/opt/tigercloud/.env',
+        '/etc/tigercloud/.env.daemon',
+      ].filter(Boolean) as string[]);
 
   let envCfg: Record<string, string> = {};
   for (const candidate of envCandidates) {
@@ -50,12 +60,22 @@ function loadDaemonConfig(): DaemonConfig {
     }
   }
 
-  const panelUrl = String(process.env.PANEL_URL || envCfg.PANEL_URL || '').trim().replace(/\/+$/, '');
-  const nodeToken = String(process.env.NODE_TOKEN || envCfg.NODE_TOKEN || '').trim();
-  const daemonPort = Number(process.env.DAEMON_PORT || envCfg.DAEMON_PORT || 8080);
-  const volumesDir = String(process.env.VOLUMES_DIR || envCfg.VOLUMES_DIR || '/var/lib/tigercloud/volumes');
-  const dockerSocket = String(process.env.DOCKER_SOCKET || envCfg.DOCKER_SOCKET || '/var/run/docker.sock');
-  const cloudflaredToken = String(process.env.CLOUDFLARED_TOKEN || envCfg.CLOUDFLARED_TOKEN || '').trim();
+  const panelUrl = String(overrides?.panelUrl ?? process.env.PANEL_URL ?? envCfg.PANEL_URL ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  const nodeToken = String(overrides?.nodeToken ?? process.env.NODE_TOKEN ?? envCfg.NODE_TOKEN ?? '').trim();
+  const parsedPort = Number(overrides?.daemonPort ?? process.env.DAEMON_PORT ?? envCfg.DAEMON_PORT ?? DEFAULT_DAEMON_PORT);
+  const daemonPort =
+    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : DEFAULT_DAEMON_PORT;
+  const volumesDir = String(
+    overrides?.volumesDir ?? process.env.VOLUMES_DIR ?? envCfg.VOLUMES_DIR ?? '/var/lib/tigercloud/volumes'
+  );
+  const dockerSocket = String(
+    overrides?.dockerSocket ?? process.env.DOCKER_SOCKET ?? envCfg.DOCKER_SOCKET ?? '/var/run/docker.sock'
+  );
+  const cloudflaredToken = String(
+    overrides?.cloudflaredToken ?? process.env.CLOUDFLARED_TOKEN ?? envCfg.CLOUDFLARED_TOKEN ?? ''
+  ).trim();
 
   if (!panelUrl || !nodeToken) {
     throw new Error(
@@ -66,9 +86,14 @@ function loadDaemonConfig(): DaemonConfig {
   return { panelUrl, nodeToken, daemonPort, volumesDir, dockerSocket, cloudflaredToken };
 }
 
-export async function startDaemonAgent() {
-  const config = loadDaemonConfig();
-  fs.mkdirSync(config.volumesDir, { recursive: true });
+export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promise<DaemonAgentHandle> {
+  const config = loadDaemonConfig(overrides);
+  try {
+    fs.mkdirSync(config.volumesDir, { recursive: true });
+  } catch {
+    config.volumesDir = path.resolve(process.cwd(), 'data', 'volumes');
+    fs.mkdirSync(config.volumesDir, { recursive: true });
+  }
 
   let docker: Docker | null = null;
   let dockerAvailable = false;
@@ -92,9 +117,11 @@ export async function startDaemonAgent() {
 
   const managed = new Map<number, ManagedContainer>();
   let ws: WebSocket | null = null;
+  let stopped = false;
+  let reconnectTimer: NodeJS.Timeout | null = null;
 
   const sendToPanel = (payload: Record<string, unknown>) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (!stopped && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
     }
   };
@@ -281,11 +308,16 @@ export async function startDaemonAgent() {
   // Connect outbound WebSocket to Panel (/ws/daemon)
   const wsUrl = config.panelUrl.replace(/^http/i, 'ws') + '/ws/daemon';
   const connectToPanel = () => {
+    if (stopped) return;
     console.log(`[TigerCloud Daemon] Connecting to Panel at ${wsUrl}...`);
     const sock = new WebSocket(wsUrl);
     ws = sock;
 
     sock.on('open', () => {
+      if (stopped) {
+        sock.close();
+        return;
+      }
       const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
       const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
       const cf = cloudflared.getStatus();
@@ -341,19 +373,22 @@ export async function startDaemonAgent() {
     });
 
     sock.on('close', () => {
+      if (stopped) return;
       console.warn('[TigerCloud Daemon] Disconnected from Panel. Reconnecting in 4s...');
-      setTimeout(connectToPanel, 4000);
+      reconnectTimer = setTimeout(connectToPanel, 4000);
     });
 
     sock.on('error', (err) => {
-      console.error('[TigerCloud Daemon] WebSocket error:', err.message);
+      if (!stopped) {
+        console.error('[TigerCloud Daemon] WebSocket error:', err.message);
+      }
     });
   };
 
   connectToPanel();
 
   // Fast heartbeat every 3s so Admin Panel reflects LIVE / ONLINE status within 3 seconds
-  setInterval(() => {
+  const heartbeatTimer = setInterval(() => {
     const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
     const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
     const cf = cloudflared.getStatus();
@@ -373,7 +408,7 @@ export async function startDaemonAgent() {
   }, 3000);
 
   // Real Docker container stats every 2s
-  setInterval(async () => {
+  const statsTimer = setInterval(async () => {
     if (!docker || !dockerAvailable) return;
     for (const entry of managed.values()) {
       try {
@@ -421,8 +456,9 @@ export async function startDaemonAgent() {
     }
   }, 2000);
 
-  // Lightweight HTTP API on port 8080 for health & volume management
+  // HTTP + WebSocket API server on Port 1020 (default) for direct subdomain:1020 & Cloudflared Tunnel (localhost:1020)
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/health', (_req, res) => {
@@ -430,6 +466,7 @@ export async function startDaemonAgent() {
     res.json({
       status: 'ok',
       mode: 'daemon',
+      daemonPort: config.daemonPort,
       hostname: os.hostname(),
       dockerAvailable,
       dockerVersion,
@@ -440,6 +477,7 @@ export async function startDaemonAgent() {
         active: cf.active,
         status: cf.status,
         binaryInstalled: cf.binaryInstalled,
+        originTarget: `http://127.0.0.1:${config.daemonPort}`,
       },
     });
   });
@@ -474,7 +512,99 @@ export async function startDaemonAgent() {
     }
   });
 
-  app.listen(config.daemonPort, '0.0.0.0', () => {
-    console.log(`[TigerCloud Daemon] Agent listening on http://0.0.0.0:${config.daemonPort} (Volumes: ${config.volumesDir})`);
+  const httpServer = http.createServer(app);
+  const daemonInboundWss = new WebSocketServer({ server: httpServer, path: '/ws' });
+
+  daemonInboundWss.on('connection', (clientSock, req) => {
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    let queryToken = '';
+    try {
+      const parsed = new URL(req.url || '/ws', `http://127.0.0.1:${config.daemonPort}`);
+      queryToken = parsed.searchParams.get('token') || '';
+    } catch {
+      queryToken = '';
+    }
+
+    if (!safeTokenEqual(bearer || queryToken, config.nodeToken)) {
+      clientSock.send(JSON.stringify({ type: 'error', message: 'Invalid daemon token.' }));
+      clientSock.close(1008, 'Unauthorized');
+      return;
+    }
+
+    const cf = cloudflared.getStatus();
+    clientSock.send(
+      JSON.stringify({
+        type: 'daemon_ready',
+        daemonPort: config.daemonPort,
+        hostname: os.hostname(),
+        dockerAvailable,
+        runningContainers: managed.size,
+        cloudflared: {
+          active: cf.active,
+          status: cf.status,
+          binaryInstalled: cf.binaryInstalled,
+        },
+      })
+    );
+
+    clientSock.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === 'ping') {
+          clientSock.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        } else if (msg.type === 'power') {
+          handlePowerCommand(msg).catch((err) => console.error('[Daemon] Inbound WS power error:', err));
+        } else if (msg.type === 'command') {
+          const entry = managed.get(Number(msg.serverId));
+          if (entry?.stream) {
+            entry.stream.write(`${String(msg.command ?? '')}\n`);
+          }
+        }
+      } catch {
+        // Ignore malformed inbound WebSocket frames
+      }
+    });
   });
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.warn(
+      `[TigerCloud Daemon] HTTP/WS listener on Port ${config.daemonPort} could not bind (${err.code || err.message}); outbound WebSocket to Panel remains active.`
+    );
+  });
+
+  httpServer.listen(config.daemonPort, '0.0.0.0', () => {
+    console.log(
+      `[TigerCloud Daemon] Node Daemon listening on Port ${config.daemonPort} (Ready for subdomain:${config.daemonPort} or Cloudflared Tunnel)`
+    );
+    console.log(
+      `[TigerCloud Daemon] HTTP/WS endpoint: http://0.0.0.0:${config.daemonPort} | Volumes: ${config.volumesDir}`
+    );
+  });
+
+  return {
+    port: config.daemonPort,
+    nodeToken: config.nodeToken,
+    stop: async () => {
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(heartbeatTimer);
+      clearInterval(statsTimer);
+      cloudflared.stop();
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
+      daemonInboundWss.close();
+      await new Promise<void>((resolve) => {
+        if (!httpServer.listening) {
+          resolve();
+          return;
+        }
+        httpServer.close(() => resolve());
+      });
+    },
+  };
 }

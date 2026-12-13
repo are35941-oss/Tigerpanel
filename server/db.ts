@@ -258,7 +258,7 @@ db.exec(`
     memory_overallocate INTEGER NOT NULL DEFAULT 0,
     disk_mb INTEGER NOT NULL DEFAULT 512000,
     disk_overallocate INTEGER NOT NULL DEFAULT 0,
-    daemon_port INTEGER NOT NULL DEFAULT 8080,
+    daemon_port INTEGER NOT NULL DEFAULT 1020,
     sftp_port INTEGER NOT NULL DEFAULT 2022,
     daemon_token TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',

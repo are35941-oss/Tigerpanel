@@ -199,6 +199,7 @@ export interface NodeItem {
   disk_mb: number;
   disk_overallocate: number;
   daemon_port: number;
+  endpoint_url?: string;
   sftp_port: number;
   daemon_token: string;
   subdomain?: string;
@@ -212,6 +213,7 @@ export interface NodeItem {
   allocated_disk_mb?: number;
   total_allocations?: number;
   free_allocations?: number;
+  localDaemonActive?: boolean;
   daemonStatus?: NodeDaemonStatus;
 }
 

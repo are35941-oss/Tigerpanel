@@ -9,6 +9,8 @@ import {
   canDeleteUser,
   canModifyUserRole,
   computeJoinAddress,
+  computeNodeEndpointUrl,
+  DEFAULT_DAEMON_PORT,
   determineInitialRole,
   generateClientApiKey,
   hashApiKey,
@@ -19,6 +21,7 @@ import {
   safeTokenEqual,
   sanitizePluginFilename,
   validateCloudflaredToken,
+  validateDaemonPort,
   validateEmail,
   validateFqdn,
   validateMinecraftVersion,
@@ -211,6 +214,25 @@ test('subdomain validation, Cloudflared token safety, masking, and join_address 
   assert.equal(computeJoinAddress('node1.tigercloud.in', '123.45.67.89', 25565), 'node1.tigercloud.in:25565');
   assert.equal(computeJoinAddress('', '123.45.67.89', 25565), '123.45.67.89:25565');
   assert.equal(computeJoinAddress(null, '123.45.67.89', 25570), '123.45.67.89:25570');
+
+  assert.equal(DEFAULT_DAEMON_PORT, 1020);
+  assert.equal(validateDaemonPort(1020), true);
+  assert.equal(validateDaemonPort(2048), true);
+  assert.equal(validateDaemonPort(80), false);
+  assert.equal(validateDaemonPort(70000), false);
+
+  assert.equal(
+    computeNodeEndpointUrl('https', 'node1.tigercloud.in', '123.45.67.89', 1020),
+    'https://node1.tigercloud.in:1020'
+  );
+  assert.equal(
+    computeNodeEndpointUrl('http', 'node1.tigercloud.in', '123.45.67.89', 1020),
+    'http://node1.tigercloud.in:1020'
+  );
+  assert.equal(
+    computeNodeEndpointUrl('https', '', '123.45.67.89', null),
+    'https://123.45.67.89:1020'
+  );
 });
 
 

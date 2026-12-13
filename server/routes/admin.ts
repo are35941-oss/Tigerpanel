@@ -28,10 +28,13 @@ import {
   canDeleteUser,
   canModifyUserRole,
   computeJoinAddress,
+  computeNodeEndpointUrl,
+  DEFAULT_DAEMON_PORT,
   maskSecretToken,
   parsePortRange,
   UserRole,
   validateCloudflaredToken,
+  validateDaemonPort,
   validateFqdn,
   validatePassword,
   validatePort,
@@ -169,11 +172,16 @@ export function createAdminRouter(
     const rawCf = String(node.cloudflared_token ?? '');
     const rest = { ...node } as Record<string, unknown>;
     delete rest.cloudflared_token;
+    const subdomain = String(node.subdomain ?? '');
+    const daemonPort = Number(node.daemon_port) || DEFAULT_DAEMON_PORT;
     return {
       ...rest,
-      subdomain: String(node.subdomain ?? ''),
+      subdomain,
+      daemon_port: daemonPort,
+      endpoint_url: computeNodeEndpointUrl(node.scheme, subdomain, node.fqdn, daemonPort),
       has_cloudflared_token: rawCf.length > 0,
       cloudflared_token_preview: maskSecretToken(rawCf),
+      localDaemonActive: runtime.getLocalDaemonNodeId() === node.id,
       daemonStatus: runtime.getNodeDaemonStatus(node.id),
     };
   };
@@ -219,7 +227,7 @@ export function createAdminRouter(
       const memoryOver = Math.max(-1, Math.min(200, Number(req.body?.memory_overallocate ?? 0) || 0));
       const diskMb = Number(req.body?.disk_mb);
       const diskOver = Math.max(-1, Math.min(200, Number(req.body?.disk_overallocate ?? 0) || 0));
-      const daemonPort = Number(req.body?.daemon_port ?? 8080);
+      const daemonPort = Number(req.body?.daemon_port ?? DEFAULT_DAEMON_PORT);
       const sftpPort = Number(req.body?.sftp_port ?? 2022);
       const description = String(req.body?.description ?? '').trim().slice(0, 240);
 
@@ -233,8 +241,8 @@ export function createAdminRouter(
       }
       if (!Number.isFinite(memoryMb) || memoryMb < 512) return res.status(400).json({ error: 'Total RAM must be at least 512 MB.' });
       if (!Number.isFinite(diskMb) || diskMb < 1024) return res.status(400).json({ error: 'Total Disk must be at least 1024 MB.' });
-      if (!validatePort(daemonPort) || !validatePort(sftpPort)) {
-        return res.status(400).json({ error: 'Daemon and SFTP ports must be between 1024 and 65535.' });
+      if (!validateDaemonPort(daemonPort) || !validatePort(sftpPort)) {
+        return res.status(400).json({ error: 'Daemon port must be 1020 (default) or 1024–65535, and SFTP port must be 1024–65535.' });
       }
 
       const token = generateDaemonToken();
@@ -309,7 +317,7 @@ export function createAdminRouter(
     const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
     const daemonToken = req.body?.regenerate_token ? generateDaemonToken() : existing.daemon_token;
 
-    if (name.length < 2 || !validateFqdn(fqdn) || !validatePort(daemonPort) || !validatePort(sftpPort)) {
+    if (name.length < 2 || !validateFqdn(fqdn) || !validateDaemonPort(daemonPort) || !validatePort(sftpPort)) {
       return res.status(400).json({ error: 'Invalid node parameters.' });
     }
     if (!validateSubdomain(subdomain)) {
@@ -409,11 +417,45 @@ export function createAdminRouter(
     return res.json({ deletedId: allocId });
   });
 
-  router.delete('/nodes/:id', (req, res) => {
+  router.post('/nodes/:id/local-daemon/start', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'Invalid node ID.' });
+    }
+    const result = await runtime.startLocalDaemonForNode(id);
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Unable to start local daemon.' });
+    }
+    // Wait briefly so the outbound WS auth handshake completes before returning
+    await new Promise((r) => setTimeout(r, 350));
+    const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as (DbNode & Record<string, unknown>) | undefined;
+    return res.json({
+      ok: true,
+      daemonPort: result.daemonPort,
+      node: node ? serializeAdminNode(node) : null,
+    });
+  });
+
+  router.post('/nodes/:id/local-daemon/stop', async (req, res) => {
+    const id = Number(req.params.id);
+    if (runtime.getLocalDaemonNodeId() === id || !Number.isInteger(id)) {
+      await runtime.stopLocalDaemon();
+    }
+    const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as (DbNode & Record<string, unknown>) | undefined;
+    return res.json({
+      ok: true,
+      node: node ? serializeAdminNode(node) : null,
+    });
+  });
+
+  router.delete('/nodes/:id', async (req, res) => {
     const id = Number(req.params.id);
     const assigned = db.prepare('SELECT COUNT(*) as c FROM servers WHERE node_id = ?').get(id) as { c: number };
     if (assigned.c > 0) {
       return res.status(409).json({ error: `Cannot delete node while ${assigned.c} server(s) are hosted on it.` });
+    }
+    if (runtime.getLocalDaemonNodeId() === id) {
+      await runtime.stopLocalDaemon();
     }
     db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
     return res.json({ deletedId: id });

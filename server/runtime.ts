@@ -22,8 +22,10 @@ import {
   getPanelSetting,
   getServerBackupsDir,
   getServerFilesDir,
+  setPanelSetting,
 } from './db';
-import { hashApiKey, hasServerPermission, safeTokenEqual } from './security';
+import { DaemonAgentHandle, startDaemonAgent } from './daemon';
+import { DEFAULT_DAEMON_PORT, hashApiKey, hasServerPermission, safeTokenEqual } from './security';
 
 export interface ConsoleLogEntry {
   id: string;
@@ -110,6 +112,9 @@ export class ServerRuntimeManager {
   public dockerAvailable = false;
   public dockerInfoText = 'Local Docker socket not detected — connect a VPS Node Daemon via setup.sh (Option 2).';
   public panelCloudflared = new CloudflaredManager('Panel');
+  private localDaemonHandle: DaemonAgentHandle | null = null;
+  private localDaemonNodeId: number | null = null;
+  private panelListenPort = 3000;
 
   constructor(jwtSecret: string) {
     this.jwtSecret = jwtSecret;
@@ -119,6 +124,79 @@ export class ServerRuntimeManager {
     if (savedPanelCfToken) {
       this.panelCloudflared.start(savedPanelCfToken);
     }
+  }
+
+  public setPanelListenPort(port: number) {
+    this.panelListenPort = port;
+  }
+
+  public getLocalDaemonNodeId(): number | null {
+    return this.localDaemonNodeId;
+  }
+
+  public async autoStartSavedLocalDaemon() {
+    const saved = Number(getPanelSetting('local_daemon_node_id'));
+    if (!Number.isInteger(saved) || saved <= 0) return;
+    const node = db.prepare('SELECT id FROM nodes WHERE id = ?').get(saved) as { id: number } | undefined;
+    if (!node) {
+      setPanelSetting('local_daemon_node_id', '');
+      return;
+    }
+    await this.startLocalDaemonForNode(node.id);
+  }
+
+  public async startLocalDaemonForNode(
+    nodeId: number
+  ): Promise<{ ok: boolean; error?: string; daemonPort?: number }> {
+    const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as DbNode | undefined;
+    if (!node) {
+      return { ok: false, error: 'Node not found.' };
+    }
+
+    if (this.localDaemonHandle) {
+      await this.localDaemonHandle.stop().catch(() => {});
+      this.localDaemonHandle = null;
+      this.localDaemonNodeId = null;
+    }
+
+    const daemonPort = Number(node.daemon_port) || DEFAULT_DAEMON_PORT;
+    try {
+      const handle = await startDaemonAgent({
+        panelUrl: `http://127.0.0.1:${this.panelListenPort}`,
+        nodeToken: node.daemon_token,
+        daemonPort,
+        cloudflaredToken: String(node.cloudflared_token ?? '').trim(),
+      });
+      this.localDaemonHandle = handle;
+      this.localDaemonNodeId = node.id;
+      setPanelSetting('local_daemon_node_id', String(node.id));
+      return { ok: true, daemonPort: handle.port };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to start local daemon.',
+      };
+    }
+  }
+
+  public async stopLocalDaemon(): Promise<void> {
+    if (this.localDaemonHandle) {
+      await this.localDaemonHandle.stop().catch(() => {});
+      this.localDaemonHandle = null;
+    }
+    if (this.localDaemonNodeId) {
+      const conn = this.connectedDaemons.get(this.localDaemonNodeId);
+      if (conn) {
+        try {
+          conn.socket.close();
+        } catch {
+          // ignore
+        }
+        this.connectedDaemons.delete(this.localDaemonNodeId);
+      }
+    }
+    this.localDaemonNodeId = null;
+    setPanelSetting('local_daemon_node_id', '');
   }
 
   private async probeDockerDaemon() {
@@ -1147,6 +1225,12 @@ export class ServerRuntimeManager {
   public shutdown() {
     if (this.telemetryInterval) clearInterval(this.telemetryInterval);
     if (this.scheduleInterval) clearInterval(this.scheduleInterval);
+    this.panelCloudflared.stop();
+    if (this.localDaemonHandle) {
+      this.localDaemonHandle.stop().catch(() => {});
+      this.localDaemonHandle = null;
+      this.localDaemonNodeId = null;
+    }
     for (const state of this.states.values()) {
       this.clearTimers(state);
     }

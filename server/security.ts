@@ -148,8 +148,26 @@ export function validatePassword(password: string): string | null {
   return null;
 }
 
+export const DEFAULT_DAEMON_PORT = 1020;
+
 export function validatePort(port: number): boolean {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+export function validateDaemonPort(port: number): boolean {
+  return Number.isInteger(port) && (port === DEFAULT_DAEMON_PORT || (port >= 1024 && port <= 65535));
+}
+
+export function computeNodeEndpointUrl(
+  scheme: string | null | undefined,
+  subdomain: string | null | undefined,
+  fqdn: string | null | undefined,
+  daemonPort: number | null | undefined
+): string {
+  const proto = scheme === 'http' ? 'http' : 'https';
+  const host = String(subdomain ?? '').trim() || String(fqdn ?? '').trim();
+  const port = Number.isInteger(daemonPort) && Number(daemonPort) > 0 ? Number(daemonPort) : DEFAULT_DAEMON_PORT;
+  return `${proto}://${host}:${port}`;
 }
 
 export function validateFqdn(fqdn: string): boolean {

@@ -57,6 +57,10 @@ async function startPanelServer() {
     console.log(
       `[TigerCloud Panel] Mode=panel listening on http://0.0.0.0:${PORT} (Engine: ${runtime.getEngineInfo().mode})`
     );
+    runtime.setPanelListenPort(PORT);
+    runtime.autoStartSavedLocalDaemon().catch((err) => {
+      console.warn('[TigerCloud Panel] Auto-start local daemon warning:', err);
+    });
   });
 
   const handleShutdown = () => {

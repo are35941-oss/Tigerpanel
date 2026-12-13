@@ -8,12 +8,15 @@ import {
   Globe,
   HardDrive,
   Info,
+  Lock,
   Network,
   Pencil,
   Plus,
+  Power,
   RefreshCw,
   Terminal,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
@@ -41,6 +44,9 @@ export function AdminNodesSection({
   const [name, setName] = useState('');
   const [fqdn, setFqdn] = useState('');
   const [subdomain, setSubdomain] = useState('');
+  const [scheme, setScheme] = useState<'https' | 'http'>('https');
+  const [daemonPort, setDaemonPort] = useState(1020);
+  const [daemonPortLocked, setDaemonPortLocked] = useState(true);
   const [memoryMb, setMemoryMb] = useState(8192);
   const [diskMb, setDiskMb] = useState(50000);
   const [cloudflaredToken, setCloudflaredToken] = useState('');
@@ -49,6 +55,7 @@ export function AdminNodesSection({
   const [editingCfPreview, setEditingCfPreview] = useState('');
   const [showCfToken, setShowCfToken] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [togglingLocalId, setTogglingLocalId] = useState<number | null>(null);
 
   // Session-only map of freshly submitted CF tokens so the 1-line command can optionally include --cf-token right after creation
   const [recentCfTokens, setRecentCfTokens] = useState<Record<number, string>>({});
@@ -73,12 +80,21 @@ export function AdminNodesSection({
   }, []);
 
   const buildConnectCommand = (node: NodeItem) => {
-    const base = `sudo bash setup.sh --daemon --panel="${panelOrigin}" --token="${node.daemon_token}"`;
+    const portFlag = node.daemon_port && node.daemon_port !== 1020 ? ` --port=${node.daemon_port}` : '';
+    const base = `sudo bash setup.sh --daemon --panel="${panelOrigin}" --token="${node.daemon_token}"${portFlag}`;
     const recentCf = recentCfTokens[node.id];
     if (recentCf) {
       return `${base} --cf-token="${recentCf}"`;
     }
     return base;
+  };
+
+  const getNodeEndpointUrl = (node: NodeItem) => {
+    if (node.endpoint_url) return node.endpoint_url;
+    const proto = node.scheme === 'http' ? 'http' : 'https';
+    const host = (node.subdomain || '').trim() || node.fqdn;
+    const port = node.daemon_port || 1020;
+    return `${proto}://${host}:${port}`;
   };
 
   const connectNode = useMemo(
@@ -101,6 +117,9 @@ export function AdminNodesSection({
     setName('');
     setFqdn('');
     setSubdomain('');
+    setScheme('https');
+    setDaemonPort(1020);
+    setDaemonPortLocked(true);
     setMemoryMb(8192);
     setDiskMb(50000);
     setCloudflaredToken('');
@@ -118,6 +137,9 @@ export function AdminNodesSection({
     setName('');
     setFqdn('');
     setSubdomain('');
+    setScheme('https');
+    setDaemonPort(1020);
+    setDaemonPortLocked(true);
     setMemoryMb(8192);
     setDiskMb(50000);
     setCloudflaredToken('');
@@ -136,6 +158,8 @@ export function AdminNodesSection({
         name: name.trim(),
         fqdn: fqdn.trim(),
         subdomain: subdomain.trim(),
+        scheme,
+        daemon_port: Number(daemonPort) || 1020,
         memory_mb: Number(memoryMb),
         disk_mb: Number(diskMb),
       };
@@ -195,6 +219,9 @@ export function AdminNodesSection({
     setName(n.name);
     setFqdn(n.fqdn);
     setSubdomain(n.subdomain || '');
+    setScheme(n.scheme === 'http' ? 'http' : 'https');
+    setDaemonPort(n.daemon_port || 1020);
+    setDaemonPortLocked((n.daemon_port || 1020) === 1020);
     setMemoryMb(n.memory_mb);
     setDiskMb(n.disk_mb);
     setCloudflaredToken('');
@@ -217,6 +244,36 @@ export function AdminNodesSection({
       onRefresh();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Failed to rotate token.', 'error');
+    }
+  };
+
+  const handleToggleLocalDaemon = async (n: NodeItem) => {
+    setTogglingLocalId(n.id);
+    try {
+      if (n.localDaemonActive) {
+        await apiRequest(`/api/admin/nodes/${n.id}/local-daemon/stop`, {
+          method: 'POST',
+          token,
+        });
+        notify(`Stopped Local Daemon for ${n.name}.`, 'info');
+      } else {
+        const res = await apiRequest<{ ok: boolean; daemonPort?: number }>(
+          `/api/admin/nodes/${n.id}/local-daemon/start`,
+          {
+            method: 'POST',
+            token,
+          }
+        );
+        notify(
+          `Node "${n.name}" is now LIVE / ONLINE via Local Daemon on Port ${res.daemonPort ?? 1020}.`,
+          'success'
+        );
+      }
+      onRefresh();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to toggle local daemon.', 'error');
+    } finally {
+      setTogglingLocalId(null);
     }
   };
 
@@ -424,33 +481,111 @@ export function AdminNodesSection({
             </div>
           </div>
 
-          {/* Custom Subdomain & Cloudflared Tunnel Token */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1 border-t border-slate-800/70">
-            <div>
+          {/* Custom Subdomain, Daemon Port (1020), Scheme & Cloudflared Tunnel Token */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-3 border-t border-slate-800/70">
+            <div className="lg:col-span-5">
               <label
                 htmlFor="node-subdomain"
                 className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
               >
                 <Globe className="w-3.5 h-3.5 text-[#00F0FF]" />
-                Node Custom Domain / Subdomain (Optional)
+                Node Subdomain (Binds to Port {daemonPort || 1020})
               </label>
               <input
                 id="node-subdomain"
                 type="text"
-                placeholder="node1.tigercloud.in or play.tigercloud.in"
+                placeholder="node1.tigercloud.in"
                 value={subdomain}
                 onChange={(e) => setSubdomain(e.target.value)}
                 className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF]"
               />
               <p className="text-[11px] text-slate-500 mt-1">
-                Servers on this node display{' '}
+                Game servers join via{' '}
                 <code className="font-mono text-[#00F0FF]">
-                  {subdomain.trim() || fqdn.trim() || 'node1.tigercloud.in'}:PORT
-                </code>{' '}
-                as their player join address.
+                  {subdomain.trim() || fqdn.trim() || 'node1.tigercloud.in'}:GAME_PORT
+                </code>
               </p>
             </div>
 
+            <div className="lg:col-span-2">
+              <label htmlFor="node-scheme" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Protocol
+              </label>
+              <select
+                id="node-scheme"
+                value={scheme}
+                onChange={(e) => setScheme(e.target.value === 'http' ? 'http' : 'https')}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white focus:outline-none focus:border-[#00F0FF]"
+              >
+                <option value="https">https://</option>
+                <option value="http">http://</option>
+              </select>
+            </div>
+
+            <div className="lg:col-span-2">
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="node-daemon-port" className="text-xs font-medium text-slate-300">
+                  Daemon Port
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!daemonPortLocked) {
+                      setDaemonPort(1020);
+                      setDaemonPortLocked(true);
+                    } else {
+                      setDaemonPortLocked(false);
+                    }
+                  }}
+                  title={daemonPortLocked ? 'Locked to default Port 1020 (click to unlock)' : 'Reset & lock to Port 1020'}
+                  className="inline-flex items-center gap-1 text-[10px] font-mono text-[#00F0FF] hover:text-white cursor-pointer"
+                >
+                  {daemonPortLocked ? (
+                    <>
+                      <Lock className="w-3 h-3" />
+                      1020
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="w-3 h-3 text-amber-300" />
+                      Reset
+                    </>
+                  )}
+                </button>
+              </div>
+              <input
+                id="node-daemon-port"
+                type="number"
+                readOnly={daemonPortLocked}
+                value={daemonPort}
+                onChange={(e) => setDaemonPort(Number(e.target.value))}
+                className={`w-full px-3 py-2.5 rounded-lg border font-mono text-sm focus:outline-none ${
+                  daemonPortLocked
+                    ? 'bg-[#080C16] border-[#00F0FF]/35 text-[#00F0FF] cursor-not-allowed'
+                    : 'bg-[#0B0F19] border-slate-700 text-white focus:border-[#00F0FF]'
+                }`}
+              />
+            </div>
+
+            <div className="lg:col-span-3">
+              <div className="block text-xs font-medium text-slate-300 mb-1.5">
+                Node Daemon Endpoint
+              </div>
+              <div
+                data-testid="node-endpoint-preview"
+                className="w-full px-3 py-2.5 rounded-lg bg-[#060911] border border-[#00F0FF]/35 font-mono text-xs text-[#00F0FF] truncate"
+                title={`${scheme}://${subdomain.trim() || fqdn.trim() || 'node1.tigercloud.in'}:${daemonPort || 1020}`}
+              >
+                {scheme}://{subdomain.trim() || fqdn.trim() || 'node1.tigercloud.in'}:{daemonPort || 1020}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Listens on <code className="font-mono text-slate-300">:{daemonPort || 1020}</code> (HTTP + WS)
+              </p>
+            </div>
+          </div>
+
+          {/* Per-Node Cloudflared Tunnel Token */}
+          <div className="space-y-3 pt-2 border-t border-slate-800/70">
             <div>
               <label
                 htmlFor="node-cf-token"
@@ -483,9 +618,14 @@ export function AdminNodesSection({
                   {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
-              <div className="flex items-center justify-between gap-2 mt-1">
-                <p className="text-[11px] text-slate-500">
-                  Daemon auto-runs <code className="font-mono text-slate-400">cloudflared tunnel run --token</code> on connect.
+              <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
+                <p className="text-[11px] text-slate-400">
+                  In <strong className="text-slate-200">Cloudflare Zero Trust → Public Hostname</strong>, map{' '}
+                  <code className="font-mono text-[#00F0FF]">
+                    {subdomain.trim() || 'node1.tigercloud.in'}
+                  </code>{' '}
+                  to Service <code className="font-mono text-[#FFD700]">http://127.0.0.1:{daemonPort || 1020}</code>{' '}
+                  (<code className="font-mono text-slate-300">localhost:{daemonPort || 1020}</code>).
                 </p>
                 {editingNodeId && editingHasCfToken && (
                   <label className="inline-flex items-center gap-1.5 text-[11px] text-red-300 cursor-pointer shrink-0">
@@ -503,22 +643,36 @@ export function AdminNodesSection({
                 )}
               </div>
             </div>
-          </div>
 
-          {/* DNS Helper Tooltip / Note */}
-          <div
-            data-testid="dns-helper-note"
-            className="rounded-lg bg-[#0B1222] border border-[#00F0FF]/25 p-3.5 flex items-start gap-2.5 text-xs text-slate-300 leading-relaxed"
-          >
-            <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
-            <p>
-              Point your subdomain (e.g.,{' '}
-              <code className="font-mono text-[#00F0FF]">node1.tigercloud.in</code>) via Cloudflare
-              DNS (A/CNAME record) to this Node&apos;s IP (with Proxy/Orange Cloud{' '}
-              <strong className="text-amber-300">OFF</strong> for Minecraft TCP ports) so players
-              can join directly using{' '}
-              <code className="font-mono text-[#00F0FF]">node1.tigercloud.in:PORT</code>.
-            </p>
+            {/* DNS & Port 1020 Helper Tooltip / Note */}
+            <div
+              data-testid="dns-helper-note"
+              className="rounded-lg bg-[#0B1222] border border-[#00F0FF]/25 p-3.5 space-y-1.5 text-xs text-slate-300 leading-relaxed"
+            >
+              <div className="flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <p>
+                    <strong className="text-white">Game Server Ports:</strong> Point your subdomain (e.g.,{' '}
+                    <code className="font-mono text-[#00F0FF]">node1.tigercloud.in</code>) via Cloudflare
+                    DNS (A/CNAME record) to this Node&apos;s IP (with Proxy/Orange Cloud{' '}
+                    <strong className="text-amber-300">OFF</strong> for Minecraft TCP ports) so players
+                    can join directly using{' '}
+                    <code className="font-mono text-[#00F0FF]">node1.tigercloud.in:PORT</code>.
+                  </p>
+                  <p className="text-slate-400">
+                    <strong className="text-[#FFD700]">Cloudflared Daemon Tunnel:</strong> Route{' '}
+                    <code className="font-mono text-slate-200">
+                      {subdomain.trim() || 'node1.tigercloud.in'}
+                    </code>{' '}
+                    → <code className="font-mono text-[#FFD700]">http://127.0.0.1:{daemonPort || 1020}</code>{' '}
+                    (or <code className="font-mono text-slate-200">localhost:{daemonPort || 1020}</code>)
+                    in Cloudflare Zero Trust so Daemon HTTP/WebSocket traffic connects cleanly without
+                    opening port {daemonPort || 1020} publicly.
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center gap-3">
@@ -632,7 +786,13 @@ export function AdminNodesSection({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
               <span>
-                Panel URL: <span className="text-slate-200">{panelOrigin}</span>
+                Endpoint: <span className="text-[#00F0FF]">{getNodeEndpointUrl(connectNode)}</span>
+              </span>
+              <span>
+                CF Origin:{' '}
+                <span className="text-slate-200">
+                  http://127.0.0.1:{connectNode.daemon_port || 1020}
+                </span>
               </span>
               <span>
                 Token: <span className="text-[#FFD700]">{connectNode.daemon_token}</span>
@@ -741,18 +901,36 @@ export function AdminNodesSection({
                         Cloudflared Tunnel: {cfActive ? 'Active' : 'Inactive'}
                       </span>
 
-                      {n.subdomain ? (
-                        <span className="inline-flex items-center gap-1 font-mono text-xs text-[#00F0FF]">
-                          <Globe className="w-3 h-3" />
-                          {n.subdomain}
-                          <span className="text-slate-500">({n.fqdn})</span>
-                        </span>
-                      ) : (
-                        <span className="font-mono text-xs text-[#00F0FF]">{n.fqdn}</span>
+                      {/* Full Node Endpoint URL (https://<subdomain>:1020) */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyText(
+                            `endpoint-${n.id}`,
+                            'Node Endpoint URL',
+                            getNodeEndpointUrl(n)
+                          )
+                        }
+                        title="Click to copy Node Daemon Endpoint URL"
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#060911] border border-[#00F0FF]/30 font-mono text-xs text-[#00F0FF] hover:border-[#00F0FF] cursor-pointer"
+                      >
+                        <Globe className="w-3 h-3" />
+                        <span>{getNodeEndpointUrl(n)}</span>
+                        {copiedId === `endpoint-${n.id}` ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3 opacity-70" />
+                        )}
+                      </button>
+                      {n.subdomain && (
+                        <span className="font-mono text-[11px] text-slate-500">({n.fqdn})</span>
                       )}
                     </div>
 
                     <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+                      <span>
+                        Daemon Port: <span className="text-slate-200">{n.daemon_port || 1020}</span>
+                      </span>
                       <span>
                         RAM: {n.allocated_memory_mb ?? 0} / {n.memory_mb} MB
                       </span>
@@ -764,7 +942,7 @@ export function AdminNodesSection({
                       </span>
                       {n.has_cloudflared_token && (
                         <span className="text-[#FFD700]">
-                          CF Token: {n.cloudflared_token_preview}
+                          CF Origin: localhost:{n.daemon_port || 1020} ({n.cloudflared_token_preview})
                         </span>
                       )}
                     </div>
@@ -814,6 +992,23 @@ export function AdminNodesSection({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={togglingLocalId === n.id}
+                      onClick={() => handleToggleLocalDaemon(n)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        n.localDaemonActive
+                          ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 hover:bg-red-500/15 hover:border-red-500/45 hover:text-red-300'
+                          : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      <Power className="w-3.5 h-3.5" />
+                      {togglingLocalId === n.id
+                        ? 'Connecting...'
+                        : n.localDaemonActive
+                          ? 'Stop Local Daemon'
+                          : 'Bring Online (Local)'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setConnectNodeId(connectNodeId === n.id ? null : n.id)}

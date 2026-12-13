@@ -18,6 +18,7 @@ DIM='\033[0;37m'
 NC='\033[0m'
 
 APP_DIR="${APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+DAEMON_ENV_OPT="/opt/tigercloud/.env"
 DAEMON_ENV_LOCAL="${APP_DIR}/.env.daemon"
 DAEMON_ENV_ETC="/etc/tigercloud/.env.daemon"
 VOLUMES_DIR="/var/lib/tigercloud/volumes"
@@ -26,7 +27,7 @@ CLI_MODE=""
 CLI_PANEL_URL=""
 CLI_NODE_TOKEN=""
 CLI_CF_TOKEN=""
-CLI_DAEMON_PORT="8080"
+CLI_DAEMON_PORT="1020"
 
 print_usage() {
   cat <<'EOF'
@@ -45,7 +46,7 @@ Options:
   --panel=<URL>           TigerCloud Panel URL (e.g. https://panel.tigercloud.in)
   --token=<TOKEN>         Node Auth Token generated in Admin -> Nodes (tc_node_...)
   --cf-token=<TOKEN>      Optional Cloudflare Tunnel (cloudflared) token
-  --port=<PORT>           Daemon local health port (default: 8080)
+  --port=<PORT>           Daemon HTTP/WS port (default: 1020)
   --panel-install         Run the interactive TigerCloud Panel installer
   --playit                Install Playit.gg tunnel agent
   --status                Show PM2, Docker & cloudflared status
@@ -89,7 +90,7 @@ parse_args() {
         shift
         ;;
       --port)
-        CLI_DAEMON_PORT="${2:-8080}"
+        CLI_DAEMON_PORT="${2:-1020}"
         shift 2
         ;;
       --panel-install)
@@ -315,11 +316,11 @@ EOF
 install_daemon() {
   local INPUT_PANEL_URL="${1:-}"
   local INPUT_NODE_TOKEN="${2:-}"
-  local INPUT_DAEMON_PORT="${3:-8080}"
+  local INPUT_DAEMON_PORT="${3:-1020}"
   local INPUT_CF_TOKEN="${4:-}"
 
   echo -e "${BLUE}==============================================================${NC}"
-  echo -e "${CYAN}  TIGERCLOUD NODE DAEMON AUTO-CONNECT (MODE=daemon)${NC}"
+  echo -e "${CYAN}  TIGERCLOUD NODE DAEMON AUTO-CONNECT (MODE=daemon · Port ${INPUT_DAEMON_PORT})${NC}"
   echo -e "${BLUE}==============================================================${NC}"
 
   install_docker_engine
@@ -340,7 +341,7 @@ install_daemon() {
   fi
 
   INPUT_PANEL_URL="${INPUT_PANEL_URL%/}"
-  INPUT_DAEMON_PORT="${INPUT_DAEMON_PORT:-8080}"
+  INPUT_DAEMON_PORT="${INPUT_DAEMON_PORT:-1020}"
 
   if [[ -z "${INPUT_PANEL_URL}" || -z "${INPUT_NODE_TOKEN}" ]]; then
     echo -e "${RED}[ERROR] Both Panel URL and Node Token are required.${NC}"
@@ -352,8 +353,8 @@ install_daemon() {
     exit 1
   fi
 
-  echo -e "${CYAN}[*] Saving .env.daemon and preparing ${VOLUMES_DIR}...${NC}"
-  mkdir -p /etc/tigercloud "${VOLUMES_DIR}"
+  echo -e "${CYAN}[*] Saving DAEMON_PORT=${INPUT_DAEMON_PORT} into ${DAEMON_ENV_OPT} & preparing ${VOLUMES_DIR}...${NC}"
+  mkdir -p /opt/tigercloud /etc/tigercloud "${VOLUMES_DIR}"
 
   {
     echo "MODE=daemon"
@@ -366,11 +367,20 @@ install_daemon() {
     if [[ -n "${INPUT_CF_TOKEN}" ]]; then
       echo "CLOUDFLARED_TOKEN=${INPUT_CF_TOKEN}"
     fi
-  } > "${DAEMON_ENV_LOCAL}"
+  } > "${DAEMON_ENV_OPT}"
+  chmod 600 "${DAEMON_ENV_OPT}"
+
+  cp "${DAEMON_ENV_OPT}" "${DAEMON_ENV_LOCAL}"
   chmod 600 "${DAEMON_ENV_LOCAL}"
 
-  cp "${DAEMON_ENV_LOCAL}" "${DAEMON_ENV_ETC}"
+  cp "${DAEMON_ENV_OPT}" "${DAEMON_ENV_ETC}"
   chmod 600 "${DAEMON_ENV_ETC}"
+
+  # Open Daemon port in UFW automatically when UFW firewall is active
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    echo -e "${CYAN}[*] UFW is active — opening TCP port ${INPUT_DAEMON_PORT}...${NC}"
+    ufw allow "${INPUT_DAEMON_PORT}/tcp" || true
+  fi
 
   echo -e "${CYAN}[*] Installing Daemon runtime dependencies...${NC}"
   cd "${APP_DIR}"
@@ -378,7 +388,7 @@ install_daemon() {
 
   echo -e "${CYAN}[*] Starting TigerCloud Daemon via PM2 with systemd auto-restart...${NC}"
   pm2 delete tigercloud-daemon >/dev/null 2>&1 || true
-  MODE=daemon NODE_ENV=production DAEMON_ENV_FILE="${DAEMON_ENV_LOCAL}" \
+  MODE=daemon NODE_ENV=production DAEMON_PORT="${INPUT_DAEMON_PORT}" DAEMON_ENV_FILE="${DAEMON_ENV_OPT}" \
     pm2 start "${APP_DIR}/node_modules/.bin/tsx" \
     --name tigercloud-daemon \
     --cwd "${APP_DIR}" \
@@ -391,10 +401,11 @@ install_daemon() {
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "${GREEN}  TigerCloud Node Daemon Connected!${NC}"
+  echo -e "${GREEN}  Node Daemon listening on Port ${INPUT_DAEMON_PORT} (Ready for subdomain:${INPUT_DAEMON_PORT} or Cloudflared Tunnel)${NC}"
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}${INPUT_PANEL_URL}${NC}"
-  echo -e "  Env File    : ${CYAN}${DAEMON_ENV_LOCAL}${NC} (no config.yml needed)"
+  echo -e "  Env File    : ${CYAN}${DAEMON_ENV_OPT}${NC} (DAEMON_PORT=${INPUT_DAEMON_PORT})"
+  echo -e "  CF Target   : ${GOLD}http://127.0.0.1:${INPUT_DAEMON_PORT}${NC} (map subdomain -> localhost:${INPUT_DAEMON_PORT} in Zero Trust)"
   echo -e "  Volumes Dir : ${CYAN}${VOLUMES_DIR}${NC}"
   echo -e "  Cloudflared : ${GREEN}Installed & managed automatically by Daemon${NC}"
   echo -e "  Health Check: ${CYAN}http://127.0.0.1:${INPUT_DAEMON_PORT}/health${NC}"
