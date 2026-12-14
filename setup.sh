@@ -584,7 +584,9 @@ install_all_in_one() {
 
   install_node20_and_pm2
   install_docker_engine
-  install_cloudflared
+  if [[ -n "${CLI_CF_TOKEN}" ]]; then
+    install_cloudflared
+  fi
   ensure_app_checkout
 
   local VPS_IP
@@ -715,7 +717,9 @@ install_panel_only() {
   echo -e "${BLUE}==============================================================${NC}"
 
   install_node20_and_pm2
-  install_cloudflared
+  if [[ -n "${CLI_CF_TOKEN}" ]]; then
+    install_cloudflared
+  fi
   ensure_app_checkout
 
   local VPS_IP
@@ -798,7 +802,9 @@ install_daemon() {
 
   install_docker_engine
   install_node20_and_pm2
-  install_cloudflared
+  if [[ -n "${INPUT_CF_TOKEN}" ]]; then
+    install_cloudflared
+  fi
   ensure_app_checkout
 
   local NODES_DIR
@@ -818,10 +824,6 @@ install_daemon() {
   fi
   local NODE_SLUG
   NODE_SLUG="$(sanitize_node_slug "${INPUT_NODE_NAME}")"
-
-  if [[ -z "${INPUT_CF_TOKEN}" && "${CLI_MODE}" != "daemon" && -t 0 ]]; then
-    read -rp "$(echo -e "${GOLD}Enter Cloudflared Tunnel Token (optional, press Enter to skip): ${NC}")" INPUT_CF_TOKEN
-  fi
 
   INPUT_PANEL_URL="${INPUT_PANEL_URL%/}"
   if [[ -z "${INPUT_PANEL_URL}" || -z "${INPUT_NODE_TOKEN}" ]]; then
@@ -848,7 +850,7 @@ install_daemon() {
   local PM2_PROC_NAME="tigercloud-daemon-${NODE_SLUG}"
 
   echo -e "${BLUE}==============================================================${NC}"
-  echo -e "${CYAN}  MULTI-NODE DAEMON: ${PM2_PROC_NAME} (Port ${FINAL_PORT})${NC}"
+  echo -e "${CYAN}  EXTERNAL NODE DAEMON: ${PM2_PROC_NAME} (Port ${FINAL_PORT})${NC}"
   echo -e "${BLUE}==============================================================${NC}"
 
   echo -e "${CYAN}[*] Writing isolated node config to ${NODE_ENV_FILE}...${NC}"
@@ -875,29 +877,37 @@ install_daemon() {
     npm install
   fi
 
-  start_managed_service "${PM2_PROC_NAME}" "${NODE_ENV_FILE}" \
-    "MODE=daemon" \
-    "NODE_ENV=production" \
-    "NODE_SLUG=${NODE_SLUG}" \
-    "PANEL_URL=${INPUT_PANEL_URL}" \
-    "NODE_TOKEN=${INPUT_NODE_TOKEN}" \
-    "DAEMON_PORT=${FINAL_PORT}" \
-    "DAEMON_ENV_FILE=${NODE_ENV_FILE}" \
+  local SERVICE_ENV_ARGS=(
+    "MODE=daemon"
+    "NODE_ENV=production"
+    "NODE_SLUG=${NODE_SLUG}"
+    "PANEL_URL=${INPUT_PANEL_URL}"
+    "NODE_TOKEN=${INPUT_NODE_TOKEN}"
+    "DAEMON_PORT=${FINAL_PORT}"
+    "DAEMON_ENV_FILE=${NODE_ENV_FILE}"
     "VOLUMES_DIR=${NODE_VOLUMES_DIR}"
+  )
+  if [[ -n "${INPUT_CF_TOKEN}" ]]; then
+    SERVICE_ENV_ARGS+=("CLOUDFLARED_TOKEN=${INPUT_CF_TOKEN}")
+  fi
+
+  start_managed_service "${PM2_PROC_NAME}" "${NODE_ENV_FILE}" "${SERVICE_ENV_ARGS[@]}"
 
   echo -e "${CYAN}[*] Waiting for ${PM2_PROC_NAME} handshake with ${INPUT_PANEL_URL}...${NC}"
   sleep 2
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "${GREEN}  ${PM2_PROC_NAME} listening on Port ${FINAL_PORT} (Self-Healing Auto-Reconnect Active)${NC}"
+  echo -e "${GREEN}  ${PM2_PROC_NAME} listening on Port ${FINAL_PORT} (Direct HTTP/WS Auto-Reconnect)${NC}"
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}${INPUT_PANEL_URL}${NC}"
   echo -e "  Node Slug   : ${GOLD}${NODE_SLUG}${NC}"
   echo -e "  PM2 Process : ${CYAN}${PM2_PROC_NAME}${NC}"
   echo -e "  Config File : ${CYAN}${NODE_ENV_FILE}${NC}"
   echo -e "  Volumes Dir : ${CYAN}${NODE_VOLUMES_DIR}${NC}"
-  echo -e "  CF Origin   : ${GOLD}http://127.0.0.1:${FINAL_PORT}${NC}"
+  if [[ -n "${INPUT_CF_TOKEN}" ]]; then
+    echo -e "  CF Tunnel   : ${GOLD}Enabled silently in background (-> http://127.0.0.1:${FINAL_PORT})${NC}"
+  fi
   echo -e "  Health Check: ${CYAN}http://127.0.0.1:${FINAL_PORT}/health${NC}"
   echo -e "  Admin Panel : Node status turns ${GREEN}LIVE / ONLINE${NC} within 3 seconds."
   echo -e "  Logs        : ${DIM}pm2 logs ${PM2_PROC_NAME}${NC} (or ${DIM}${RUN_DIR}/${PM2_PROC_NAME}.log${NC})"

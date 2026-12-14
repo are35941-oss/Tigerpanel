@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   Cloud,
   Copy,
   Eye,
@@ -58,11 +59,12 @@ export function AdminNodesSection({
   const [editingHasCfToken, setEditingHasCfToken] = useState(false);
   const [editingCfPreview, setEditingCfPreview] = useState('');
   const [showCfToken, setShowCfToken] = useState(false);
+  const [cfAccordionOpen, setCfAccordionOpen] = useState(false);
+  const [settingsCfOpen, setSettingsCfOpen] = useState(false);
+  const [settingsCfInput, setSettingsCfInput] = useState('');
+  const [settingsCfSaving, setSettingsCfSaving] = useState(false);
   const [saving, setSaving] = useState(false);
   const [togglingLocalId, setTogglingLocalId] = useState<number | null>(null);
-
-  // Session-only map of freshly submitted CF tokens so the 1-line command can optionally include --cf-token right after creation
-  const [recentCfTokens, setRecentCfTokens] = useState<Record<number, string>>({});
 
   // One-line Auto-Connect Command panel
   const [connectNodeId, setConnectNodeId] = useState<number | null>(null);
@@ -99,12 +101,7 @@ export function AdminNodesSection({
   const buildConnectCommand = (node: NodeItem) => {
     const port = node.daemon_port || 1020;
     const slug = node.node_slug || `node-${node.id}`;
-    const base = `bash <(curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigerpanel/main/setup.sh) --daemon --panel="${panelOrigin}" --token="${node.daemon_token}" --port="${port}" --name="${slug}"`;
-    const recentCf = recentCfTokens[node.id];
-    if (recentCf) {
-      return `${base} --cf-token="${recentCf}"`;
-    }
-    return base;
+    return `bash <(curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigerpanel/main/setup.sh) --daemon --panel="${panelOrigin}" --token="${node.daemon_token}" --port="${port}" --name="${slug}"`;
   };
 
   const getNodeEndpointUrl = (node: NodeItem) => {
@@ -145,6 +142,7 @@ export function AdminNodesSection({
     setEditingHasCfToken(false);
     setEditingCfPreview('');
     setShowCfToken(false);
+    setCfAccordionOpen(false);
     setShowForm(true);
     window.setTimeout(() => nameInputRef.current?.focus(), 40);
   };
@@ -165,6 +163,7 @@ export function AdminNodesSection({
     setEditingHasCfToken(false);
     setEditingCfPreview('');
     setShowCfToken(false);
+    setCfAccordionOpen(false);
   };
 
   const handleSaveNode = async (e: React.FormEvent) => {
@@ -193,15 +192,6 @@ export function AdminNodesSection({
           token,
           body,
         });
-        if (clearCfToken) {
-          setRecentCfTokens((prev) => {
-            const copy = { ...prev };
-            delete copy[editingNodeId];
-            return copy;
-          });
-        } else if (trimmedCf) {
-          setRecentCfTokens((prev) => ({ ...prev, [editingNodeId]: trimmedCf }));
-        }
         notify(`Node "${body.name}" updated.`, 'success');
         closeForm();
         onRefresh();
@@ -214,9 +204,6 @@ export function AdminNodesSection({
           token,
           body,
         });
-        if (trimmedCf) {
-          setRecentCfTokens((prev) => ({ ...prev, [res.node.id]: trimmedCf }));
-        }
         notify(
           `Node "${body.name}" created. Run the 1-line connect command on your VPS.`,
           'success'
@@ -229,6 +216,36 @@ export function AdminNodesSection({
       notify(err instanceof Error ? err.message : 'Unable to save node.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveSettingsCloudflared = async (node: NodeItem, clear = false) => {
+    setSettingsCfSaving(true);
+    try {
+      const payload = clear
+        ? { clear_cloudflared_token: true }
+        : { cloudflared_token: settingsCfInput.trim() };
+      if (!clear && !settingsCfInput.trim()) {
+        notify('Enter a Cloudflare Tunnel token first.', 'error');
+        return;
+      }
+      await apiRequest(`/api/admin/nodes/${node.id}`, {
+        method: 'PATCH',
+        token,
+        body: payload,
+      });
+      setSettingsCfInput('');
+      notify(
+        clear
+          ? `Removed Cloudflare Tunnel token from ${node.name}.`
+          : `Saved Cloudflare Tunnel token for ${node.name} (auto-synced to connected Daemon).`,
+        'success'
+      );
+      onRefresh();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to update Cloudflare Tunnel token.', 'error');
+    } finally {
+      setSettingsCfSaving(false);
     }
   };
 
@@ -247,6 +264,7 @@ export function AdminNodesSection({
     setEditingHasCfToken(Boolean(n.has_cloudflared_token));
     setEditingCfPreview(n.cloudflared_token_preview || '');
     setShowCfToken(false);
+    setCfAccordionOpen(false);
     setShowForm(true);
     window.setTimeout(() => nameInputRef.current?.focus(), 40);
   };
@@ -393,7 +411,7 @@ export function AdminNodesSection({
             </span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Configure VPS nodes, custom subdomains, port pools, and per-node Cloudflared Tunnels.
+            Configure VPS nodes, custom subdomains, port pools, and 1-line Daemon connections.
           </p>
         </div>
 
@@ -608,95 +626,105 @@ export function AdminNodesSection({
             </div>
           </div>
 
-          {/* Per-Node Cloudflared Tunnel Token */}
-          <div className="space-y-3 pt-2 border-t border-slate-800/70">
-            <div>
-              <label
-                htmlFor="node-cf-token"
-                className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
-              >
-                <Cloud className="w-3.5 h-3.5 text-[#FFD700]" />
-                Cloudflared Tunnel Token (Optional)
-              </label>
-              <div className="relative">
-                <input
-                  id="node-cf-token"
-                  type={showCfToken ? 'text' : 'password'}
-                  autoComplete="off"
-                  disabled={clearCfToken}
-                  placeholder={
-                    editingHasCfToken
-                      ? `Saved (${editingCfPreview}) — enter new token to replace`
-                      : 'eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)'
-                  }
-                  value={cloudflaredToken}
-                  onChange={(e) => setCloudflaredToken(e.target.value)}
-                  className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FFD700] disabled:opacity-45"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowCfToken((v) => !v)}
-                  aria-label={showCfToken ? 'Hide Cloudflared token' : 'Show Cloudflared token'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                >
-                  {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
-                <p className="text-[11px] text-slate-400">
-                  In <strong className="text-slate-200">Cloudflare Zero Trust → Public Hostname</strong>, map{' '}
-                  <code className="font-mono text-[#00F0FF]">
-                    {subdomain.trim() || 'node1.tigercloud.in'}
-                  </code>{' '}
-                  to Service <code className="font-mono text-[#FFD700]">http://127.0.0.1:{daemonPort || 1020}</code>{' '}
-                  (<code className="font-mono text-slate-300">localhost:{daemonPort || 1020}</code>).
-                </p>
-                {editingNodeId && editingHasCfToken && (
-                  <label className="inline-flex items-center gap-1.5 text-[11px] text-red-300 cursor-pointer shrink-0">
-                    <input
-                      type="checkbox"
-                      checked={clearCfToken}
-                      onChange={(e) => {
-                        setClearCfToken(e.target.checked);
-                        if (e.target.checked) setCloudflaredToken('');
-                      }}
-                      className="rounded border-slate-700 bg-[#0B0F19]"
-                    />
-                    Remove saved token
-                  </label>
-                )}
-              </div>
-            </div>
-
-            {/* DNS & Port 1020 Helper Tooltip / Note */}
-            <div
-              data-testid="dns-helper-note"
-              className="rounded-lg bg-[#0B1222] border border-[#00F0FF]/25 p-3.5 space-y-1.5 text-xs text-slate-300 leading-relaxed"
+          {/* Optional Collapsible Accordion: Cloudflare Tunnel (NAT / No Public IP only) */}
+          <div className="pt-2 border-t border-slate-800/70">
+            <button
+              type="button"
+              onClick={() => setCfAccordionOpen((o) => !o)}
+              aria-expanded={cfAccordionOpen}
+              className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-800 hover:border-slate-700 text-left transition-colors cursor-pointer"
             >
-              <div className="flex items-start gap-2.5">
-                <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
-                <div className="space-y-1">
-                  <p>
-                    <strong className="text-white">Game Server Ports:</strong> Point your subdomain (e.g.,{' '}
-                    <code className="font-mono text-[#00F0FF]">node1.tigercloud.in</code>) via Cloudflare
-                    DNS (A/CNAME record) to this Node&apos;s IP (with Proxy/Orange Cloud{' '}
-                    <strong className="text-amber-300">OFF</strong> for Minecraft TCP ports) so players
-                    can join directly using{' '}
-                    <code className="font-mono text-[#00F0FF]">node1.tigercloud.in:PORT</code>.
-                  </p>
-                  <p className="text-slate-400">
-                    <strong className="text-[#FFD700]">Cloudflared Daemon Tunnel:</strong> Route{' '}
-                    <code className="font-mono text-slate-200">
-                      {subdomain.trim() || 'node1.tigercloud.in'}
-                    </code>{' '}
-                    → <code className="font-mono text-[#FFD700]">http://127.0.0.1:{daemonPort || 1020}</code>{' '}
-                    (or <code className="font-mono text-slate-200">localhost:{daemonPort || 1020}</code>)
-                    in Cloudflare Zero Trust so Daemon HTTP/WebSocket traffic connects cleanly without
-                    opening port {daemonPort || 1020} publicly.
-                  </p>
+              <span className="flex items-center gap-2 text-xs font-medium text-slate-300">
+                <Cloud className="w-3.5 h-3.5 text-[#FFD700] shrink-0" />
+                <span>Optional: Cloudflare Tunnel (For NAT / No Public IP)</span>
+                {editingHasCfToken && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono text-emerald-300">
+                    Token Saved
+                  </span>
+                )}
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 transition-transform ${
+                  cfAccordionOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {cfAccordionOpen && (
+              <div className="mt-3 space-y-3 rounded-lg bg-[#0B1222]/80 border border-slate-800 p-4">
+                <div>
+                  <label
+                    htmlFor="node-cf-token"
+                    className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-[#FFD700]" />
+                    Cloudflared Tunnel Token
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="node-cf-token"
+                      type={showCfToken ? 'text' : 'password'}
+                      autoComplete="off"
+                      disabled={clearCfToken}
+                      placeholder={
+                        editingHasCfToken
+                          ? `Saved (${editingCfPreview}) — enter new token to replace`
+                          : 'eyJhIjoi... (Only needed behind NAT / no public IP)'
+                      }
+                      value={cloudflaredToken}
+                      onChange={(e) => setCloudflaredToken(e.target.value)}
+                      className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FFD700] disabled:opacity-45"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCfToken((v) => !v)}
+                      aria-label={showCfToken ? 'Hide Cloudflared token' : 'Show Cloudflared token'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      {showCfToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
+                    <p className="text-[11px] text-slate-400">
+                      Not needed for standard VPS setups. For NAT hosts, map{' '}
+                      <code className="font-mono text-[#00F0FF]">
+                        {subdomain.trim() || 'node1.tigercloud.in'}
+                      </code>{' '}
+                      →{' '}
+                      <code className="font-mono text-[#FFD700]">
+                        http://127.0.0.1:{daemonPort || 1020}
+                      </code>{' '}
+                      in Cloudflare Zero Trust.
+                    </p>
+                    {editingNodeId && editingHasCfToken && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-red-300 cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={clearCfToken}
+                          onChange={(e) => {
+                            setClearCfToken(e.target.checked);
+                            if (e.target.checked) setCloudflaredToken('');
+                          }}
+                          className="rounded border-slate-700 bg-[#0B0F19]"
+                        />
+                        Remove saved token
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  data-testid="dns-helper-note"
+                  className="rounded-lg bg-[#060911] border border-[#00F0FF]/20 p-3 text-xs text-slate-400 leading-relaxed flex items-start gap-2"
+                >
+                  <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    When saved here, the token is pushed securely over WebSocket to the connected
+                    Daemon—you do not need to include it in your initial 1-line setup command.
+                  </span>
                 </div>
               </div>
-            </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -766,8 +794,8 @@ export function AdminNodesSection({
                 (with automatic <code className="font-mono text-slate-300">nohup</code> fallback),
                 and turns this node <span className="text-emerald-400 font-medium">ONLINE</span>{' '}
                 within 3 seconds.
-                {connectNode.has_cloudflared_token && !recentCfTokens[connectNode.id] && (
-                  <> Your saved Cloudflared Tunnel token will auto-sync automatically on connect.</>
+                {connectNode.has_cloudflared_token && (
+                  <> Your optional Cloudflared Tunnel token will auto-sync silently on connect.</>
                 )}
               </p>
             </div>
@@ -830,12 +858,14 @@ export function AdminNodesSection({
               <span>
                 Endpoint: <span className="text-[#00F0FF]">{getNodeEndpointUrl(connectNode)}</span>
               </span>
-              <span>
-                CF Origin:{' '}
-                <span className="text-slate-200">
-                  http://127.0.0.1:{connectNode.daemon_port || 1020}
+              {connectNode.has_cloudflared_token && (
+                <span>
+                  CF Origin:{' '}
+                  <span className="text-slate-200">
+                    http://127.0.0.1:{connectNode.daemon_port || 1020}
+                  </span>
                 </span>
-              </span>
+              )}
               <span>
                 Token: <span className="text-[#FFD700]">{connectNode.daemon_token}</span>
               </span>
@@ -874,7 +904,7 @@ export function AdminNodesSection({
           <h3 className="font-display text-lg font-semibold text-white">0 Nodes</h3>
           <p className="text-sm text-slate-400 max-w-md mx-auto">
             No VPS nodes are connected yet. Create your first node to configure its subdomain, port
-            pool, Cloudflared tunnel, and 1-line connect command.
+            pool, and 1-line Daemon connect command.
           </p>
           {!showForm && (
             <button
@@ -937,20 +967,22 @@ export function AdminNodesSection({
                         {isOnline ? 'LIVE / ONLINE' : 'OFFLINE'}
                       </span>
 
-                      {/* Live Cloudflared Tunnel Badge */}
-                      <span
-                        data-testid={`node-cf-badge-${n.id}`}
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
-                          cfActive
-                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
-                            : cfStatus === 'starting'
-                              ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                              : 'bg-slate-800/70 border-slate-700/80 text-slate-400'
-                        }`}
-                      >
-                        <Cloud className="w-3 h-3" />
-                        Cloudflared Tunnel: {cfActive ? 'Active' : 'Inactive'}
-                      </span>
+                      {/* Optional Cloudflared Tunnel Badge (only shown if configured or active) */}
+                      {(n.has_cloudflared_token || cfActive || cfStatus === 'starting') && (
+                        <span
+                          data-testid={`node-cf-badge-${n.id}`}
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                            cfActive
+                              ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                              : cfStatus === 'starting'
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-slate-800/70 border-slate-700/80 text-slate-400'
+                          }`}
+                        >
+                          <Cloud className="w-3 h-3" />
+                          Cloudflared Tunnel: {cfActive ? 'Active' : cfStatus === 'starting' ? 'Starting' : 'Configured'}
+                        </span>
+                      )}
 
                       {/* Full Node Endpoint URL (https://<subdomain>:1020) */}
                       <button
@@ -1401,20 +1433,86 @@ export function AdminNodesSection({
             )}
 
             {inspectTab === 'settings' && (
-              <div className="tc-surface rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-                <div className="text-xs space-y-1">
-                  <div className="font-bold text-sm">Node Configuration & Tunnel Settings</div>
-                  <p style={{ color: 'var(--tc-text-muted)' }}>
-                    Edit Node Name, Subdomain, Daemon Port ({node.daemon_port || 1020}), RAM/Disk limits, or Cloudflared Tunnel Token.
-                  </p>
+              <div className="space-y-4">
+                <div className="tc-surface rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="text-xs space-y-1">
+                    <div className="font-bold text-sm">Node Configuration</div>
+                    <p style={{ color: 'var(--tc-text-muted)' }}>
+                      Edit Node Name, Subdomain, Daemon Port ({node.daemon_port || 1020}), and RAM/Disk capacity limits.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => startEdit(node)}
+                    className="tc-btn-primary px-4 py-2 rounded-lg text-xs whitespace-nowrap cursor-pointer"
+                  >
+                    Open Node Settings Editor
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => startEdit(node)}
-                  className="tc-btn-primary px-4 py-2 rounded-lg text-xs whitespace-nowrap"
-                >
-                  Open Full Node Settings Editor
-                </button>
+
+                {/* Collapsible Optional Cloudflare Tunnel Accordion in Node Settings Tab */}
+                <div className="tc-surface rounded-xl overflow-hidden border" style={{ borderColor: 'var(--tc-border)' }}>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsCfOpen((o) => !o)}
+                    aria-expanded={settingsCfOpen}
+                    className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 text-xs font-semibold">
+                      <Cloud className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Optional: Cloudflare Tunnel (For NAT / No Public IP)</span>
+                      {node.has_cloudflared_token && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono text-emerald-400">
+                          Configured
+                        </span>
+                      )}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 opacity-70 transition-transform ${
+                        settingsCfOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                  {settingsCfOpen && (
+                    <div className="px-5 pb-5 pt-2 space-y-3 border-t" style={{ borderColor: 'var(--tc-border)' }}>
+                      <p className="text-xs" style={{ color: 'var(--tc-text-muted)' }}>
+                        Standard VPS nodes with a public IP connect directly over Port {node.daemon_port || 1020} and do not need Cloudflare Tunnel. Only set a token here if this node is behind NAT or has no public IP.
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={settingsCfInput}
+                          onChange={(e) => setSettingsCfInput(e.target.value)}
+                          placeholder={
+                            node.has_cloudflared_token
+                              ? `Saved (${node.cloudflared_token_preview}) — paste new token to replace`
+                              : 'eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)'
+                          }
+                          className="tc-input flex-1 px-3 py-2 rounded-lg font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={settingsCfSaving}
+                          onClick={() => handleSaveSettingsCloudflared(node, false)}
+                          className="tc-btn-primary px-4 py-2 rounded-lg text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
+                        >
+                          {settingsCfSaving ? 'Saving...' : 'Save & Push Token'}
+                        </button>
+                        {node.has_cloudflared_token && (
+                          <button
+                            type="button"
+                            disabled={settingsCfSaving}
+                            onClick={() => handleSaveSettingsCloudflared(node, true)}
+                            className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold hover:bg-red-500/20 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            Remove Token
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
