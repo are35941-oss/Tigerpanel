@@ -155,7 +155,26 @@ export function validatePort(port: number): boolean {
 }
 
 export function validateDaemonPort(port: number): boolean {
-  return Number.isInteger(port) && (port === DEFAULT_DAEMON_PORT || (port >= 1024 && port <= 65535));
+  return Number.isInteger(port) && port >= DEFAULT_DAEMON_PORT && port <= 65535;
+}
+
+export function findNextAvailableDaemonPort(usedPorts: number[], startPort = DEFAULT_DAEMON_PORT): number {
+  const used = new Set(usedPorts.filter((p) => Number.isInteger(p) && p >= DEFAULT_DAEMON_PORT));
+  let candidate = Math.max(DEFAULT_DAEMON_PORT, startPort);
+  while (used.has(candidate) && candidate < 65535) {
+    candidate += 1;
+  }
+  return candidate;
+}
+
+export function sanitizeNodeSlug(input: string | null | undefined, fallback = 'node-1'): string {
+  const cleaned = String(input ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
 }
 
 export function computeNodeEndpointUrl(
@@ -368,5 +387,113 @@ export function computeJoinAddress(
   const host = (nodeSubdomain ?? '').trim() || ipAddress.trim();
   return `${host}:${port}`;
 }
+
+export const VALID_THEMES = ['cyber', 'pterodactyl', 'emerald', 'royal', 'light'] as const;
+export type ThemeId = (typeof VALID_THEMES)[number];
+
+export function validateTheme(raw: unknown): ThemeId | null {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if ((VALID_THEMES as readonly string[]).includes(value)) {
+    return value as ThemeId;
+  }
+  return null;
+}
+
+export const APPLICATION_API_RESOURCES = ['servers', 'nodes', 'users', 'locations', 'eggs'] as const;
+export type ApplicationApiResource = (typeof APPLICATION_API_RESOURCES)[number];
+export type ApplicationApiLevel = 'none' | 'read' | 'read_write';
+export type ApplicationApiPermissions = Record<ApplicationApiResource, ApplicationApiLevel>;
+
+export function normalizeApplicationApiPermissions(raw: unknown): ApplicationApiPermissions {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const result = {} as ApplicationApiPermissions;
+  for (const res of APPLICATION_API_RESOURCES) {
+    const val = String(src[res] ?? 'none').toLowerCase();
+    result[res] = val === 'read_write' ? 'read_write' : val === 'read' ? 'read' : 'none';
+  }
+  return result;
+}
+
+/**
+ * Generates a Pterodactyl-compatible Application API key (ptla_...) and its SHA-256 hash.
+ */
+export function generateApplicationApiKey(): { fullKey: string; identifier: string; keyHash: string } {
+  const token = crypto.randomBytes(24).toString('hex');
+  const fullKey = `ptla_${token}`;
+  const identifier = fullKey.slice(0, 13);
+  const keyHash = hashApiKey(fullKey);
+  return { fullKey, identifier, keyHash };
+}
+
+/**
+ * Checks whether an Application API key has permission to invoke a given /api/admin/* path and HTTP method.
+ */
+export function checkApplicationApiPermission(
+  permissions: ApplicationApiPermissions,
+  adminSubPath: string,
+  method: string
+): { allowed: boolean; resource?: ApplicationApiResource; reason?: string } {
+  const cleanPath = adminSubPath.replace(/^\/+/, '').toLowerCase();
+  const isReadMethod = method.toUpperCase() === 'GET' || method.toUpperCase() === 'HEAD';
+
+  let resource: ApplicationApiResource | null = null;
+  if (cleanPath.startsWith('servers')) resource = 'servers';
+  else if (cleanPath.startsWith('nodes') || cleanPath.startsWith('database-hosts') || cleanPath.startsWith('mounts')) resource = 'nodes';
+  else if (cleanPath.startsWith('users')) resource = 'users';
+  else if (cleanPath.startsWith('locations')) resource = 'locations';
+  else if (cleanPath.startsWith('nests') || cleanPath.startsWith('eggs')) resource = 'eggs';
+  else if (cleanPath.startsWith('overview')) {
+    const hasAnyRead = APPLICATION_API_RESOURCES.some((r) => permissions[r] !== 'none');
+    return hasAnyRead
+      ? { allowed: true }
+      : { allowed: false, reason: 'Application API key lacks read permissions.' };
+  } else {
+    // Settings & Application API key management require interactive session JWT (not ptla_ self-escalation)
+    return { allowed: false, reason: 'This administrative endpoint requires an interactive admin session.' };
+  }
+
+  const level = permissions[resource] ?? 'none';
+  if (level === 'none') {
+    return { allowed: false, resource, reason: `Application API key lacks "${resource}" permission.` };
+  }
+  if (!isReadMethod && level !== 'read_write') {
+    return { allowed: false, resource, reason: `Application API key requires Read & Write access for "${resource}".` };
+  }
+  return { allowed: true, resource };
+}
+
+const BLOCKED_MOUNT_PREFIXES = ['/etc/shadow', '/etc/passwd', '/root/.ssh', '/proc', '/sys', '/dev'];
+
+export function validateSafeMountPath(rawPath: string): { valid: boolean; normalized?: string; error?: string } {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > 240) {
+    return { valid: false, error: 'Mount path must be a non-empty absolute path (max 240 chars).' };
+  }
+  if (!trimmed.startsWith('/')) {
+    return { valid: false, error: 'Mount path must be an absolute POSIX path starting with "/".' };
+  }
+  if (trimmed.split('/').includes('..')) {
+    return { valid: false, error: 'Mount path cannot contain parent directory traversal ("..").' };
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (normalized === '/' || BLOCKED_MOUNT_PREFIXES.some((p) => normalized === p || normalized.startsWith(p + '/'))) {
+    return { valid: false, error: `Mount path "${normalized}" is restricted for host security.` };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateLogoUrl(raw: string): boolean {
+  const value = String(raw ?? '').trim();
+  if (!value) return true;
+  if (value.length > 512) return false;
+  if (value.startsWith('/')) return !value.startsWith('//');
+  try {
+    const u = new URL(value);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 
 

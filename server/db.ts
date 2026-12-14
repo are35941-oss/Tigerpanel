@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { determineInitialRole, UserRole } from './security';
+import { determineInitialRole, ThemeId, UserRole, validateTheme } from './security';
 
 export interface DbUser {
   id: number;
@@ -14,6 +14,7 @@ export interface DbUser {
   totp_enabled: number;
   totp_secret: string | null;
   totp_temp_secret: string | null;
+  theme?: string;
   created_at: string;
 }
 
@@ -24,6 +25,7 @@ export interface PublicUser {
   role: UserRole;
   is_owner: boolean;
   totp_enabled: boolean;
+  theme: ThemeId;
   created_at: string;
   server_count?: number;
 }
@@ -34,6 +36,7 @@ export interface DbLocation {
   description: string;
   created_at: string;
   node_count?: number;
+  server_count?: number;
 }
 
 export interface DbNode {
@@ -94,6 +97,8 @@ export interface DbEgg {
   docker_image: string;
   docker_images_json: string;
   startup_command: string;
+  stop_command?: string;
+  log_config_json?: string;
   config_files_json: string;
   variables_json: string;
   default_files_json: string;
@@ -115,8 +120,11 @@ export interface DbServer {
   ip_address: string;
   port: number;
   memory_mb: number;
+  swap_mb?: number;
+  io_weight?: number;
   cpu_percent: number;
   disk_mb: number;
+  allocation_limit?: number;
   database_limit: number;
   backup_limit: number;
   egg: string;
@@ -128,6 +136,30 @@ export interface DbServer {
   env_vars_json: string;
   status: string;
   suspended: number;
+  created_at: string;
+}
+
+export interface DbDatabaseHost {
+  id: number;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  max_databases: number;
+  node_id: number | null;
+  created_at: string;
+}
+
+export interface DbMount {
+  id: number;
+  uuid: string;
+  name: string;
+  description: string;
+  source_path: string;
+  target_path: string;
+  read_only: number;
+  user_mountable: number;
   created_at: string;
 }
 
@@ -176,6 +208,7 @@ export function toPublicUser(user: DbUser & { server_count?: number }): PublicUs
     role: user.role,
     is_owner: Boolean(user.is_owner),
     totp_enabled: Boolean(user.totp_enabled),
+    theme: validateTheme(user.theme) ?? 'cyber',
     created_at: user.created_at,
     ...(typeof user.server_count === 'number' ? { server_count: user.server_count } : {}),
   };
@@ -422,6 +455,67 @@ db.exec(`
     value TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS application_api_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    identifier TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    memo TEXT NOT NULL,
+    permissions_json TEXT NOT NULL DEFAULT '{}',
+    last_used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS database_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 3306,
+    username TEXT NOT NULL,
+    password TEXT NOT NULL DEFAULT '',
+    max_databases INTEGER NOT NULL DEFAULT 0,
+    node_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS mounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    read_only INTEGER NOT NULL DEFAULT 0,
+    user_mountable INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS mount_eggs (
+    mount_id INTEGER NOT NULL,
+    egg_id INTEGER NOT NULL,
+    PRIMARY KEY (mount_id, egg_id),
+    FOREIGN KEY (mount_id) REFERENCES mounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (egg_id) REFERENCES eggs(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS mount_nodes (
+    mount_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    PRIMARY KEY (mount_id, node_id),
+    FOREIGN KEY (mount_id) REFERENCES mounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS server_mounts (
+    server_id INTEGER NOT NULL,
+    mount_id INTEGER NOT NULL,
+    PRIMARY KEY (server_id, mount_id),
+    FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+    FOREIGN KEY (mount_id) REFERENCES mounts(id) ON DELETE CASCADE
+  );
 `);
 
 // Ensure additive columns for existing SQLite databases created before v2.2
@@ -433,15 +527,22 @@ ensureColumn('nodes', 'cloudflared_token', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'totp_secret', 'TEXT');
 ensureColumn('users', 'totp_temp_secret', 'TEXT');
+ensureColumn('users', 'theme', "TEXT NOT NULL DEFAULT 'cyber'");
 ensureColumn('nodes', 'location_id', 'INTEGER');
 ensureColumn('nodes', 'memory_overallocate', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('nodes', 'disk_overallocate', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('nodes', 'sftp_port', 'INTEGER NOT NULL DEFAULT 2022');
 ensureColumn('servers', 'egg_id', 'INTEGER');
+ensureColumn('servers', 'swap_mb', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('servers', 'io_weight', 'INTEGER NOT NULL DEFAULT 500');
+ensureColumn('servers', 'allocation_limit', 'INTEGER NOT NULL DEFAULT 2');
 ensureColumn('servers', 'database_limit', 'INTEGER NOT NULL DEFAULT 3');
 ensureColumn('servers', 'backup_limit', 'INTEGER NOT NULL DEFAULT 5');
 ensureColumn('servers', 'env_vars_json', "TEXT NOT NULL DEFAULT '{}'");
 ensureColumn('servers', 'suspended', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('eggs', 'stop_command', "TEXT NOT NULL DEFAULT 'stop'");
+ensureColumn('eggs', 'log_config_json', "TEXT NOT NULL DEFAULT '{}'");
+ensureColumn('server_databases', 'database_host_id', 'INTEGER');
 
 export function getPanelSetting(key: string): string {
   const row = db.prepare('SELECT value FROM panel_settings WHERE key = ?').get(key) as
@@ -618,6 +719,113 @@ if (nestCount === 0) {
     }),
     9000, 1024, 100, 10240
   );
+}
+
+// Idempotently ensure Voice Servers nest and Bungeecord / Voice eggs exist even on upgraded databases
+{
+  const mcNest = db.prepare("SELECT id FROM nests WHERE name = 'Minecraft'").get() as { id: number } | undefined;
+  if (mcNest) {
+    const hasBungee = db.prepare("SELECT id FROM eggs WHERE slug = 'minecraft-bungeecord'").get();
+    if (!hasBungee) {
+      db.prepare(`
+        INSERT OR IGNORE INTO eggs (
+          nest_id, uuid, slug, name, description, author, docker_image, docker_images_json,
+          startup_command, stop_command, config_files_json, variables_json, default_files_json,
+          default_port, default_memory_mb, default_cpu_percent, default_disk_mb
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        mcNest.id,
+        generateLongUuid(),
+        'minecraft-bungeecord',
+        'Bungeecord',
+        'Classic SpigotMC Bungeecord proxy for linking multiple Minecraft servers',
+        'support@tigercloud.io',
+        'eclipse-temurin:21-jre',
+        JSON.stringify(['eclipse-temurin:21-jre', 'eclipse-temurin:17-jre']),
+        'java -Xms128M -Xmx{{MAX_RAM}}M {{STARTUP_FLAGS}} -jar {{SERVER_JARFILE}}',
+        'end',
+        JSON.stringify({ 'config.yml': { parser: 'yaml', find: { 'listeners[0].host': '0.0.0.0:{{SERVER_PORT}}' } } }),
+        JSON.stringify([
+          { name: 'Bungeecord Jar File', description: 'Proxy JAR filename executed on startup', env_variable: 'SERVER_JARFILE', default_value: 'BungeeCord.jar', rules: 'required|string' },
+          { name: 'Startup Flags', description: 'Optional JVM flags', env_variable: 'STARTUP_FLAGS', default_value: '', rules: 'nullable|string' },
+        ]),
+        JSON.stringify({
+          'config.yml': 'listeners:\n- host: 0.0.0.0:25577\n  motd: "&bTigerCloud Bungeecord Proxy"\n  max_players: 250\nservers:\n  lobby:\n    address: 127.0.0.1:25565\n    restricted: false\n',
+        }),
+        25577, 1024, 100, 5120
+      );
+    }
+  }
+
+  let voiceNest = db.prepare("SELECT id FROM nests WHERE name = 'Voice Servers'").get() as { id: number } | undefined;
+  if (!voiceNest) {
+    const info = db
+      .prepare('INSERT INTO nests (name, description, author) VALUES (?, ?, ?)')
+      .run('Voice Servers', 'Low-latency VoIP communication servers (TeamSpeak 3, Mumble)', 'support@tigercloud.io');
+    voiceNest = { id: Number(info.lastInsertRowid) };
+  }
+
+  const hasTs3 = db.prepare("SELECT id FROM eggs WHERE slug = 'voice-teamspeak3'").get();
+  if (!hasTs3) {
+    db.prepare(`
+      INSERT OR IGNORE INTO eggs (
+        nest_id, uuid, slug, name, description, author, docker_image, docker_images_json,
+        startup_command, stop_command, config_files_json, variables_json, default_files_json,
+        default_port, default_memory_mb, default_cpu_percent, default_disk_mb
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      voiceNest.id,
+      generateLongUuid(),
+      'voice-teamspeak3',
+      'TeamSpeak 3 Server',
+      'Crystal-clear TeamSpeak 3 voice communications server',
+      'support@tigercloud.io',
+      'ghcr.io/pterodactyl/yolks:voice_ts3',
+      JSON.stringify(['ghcr.io/pterodactyl/yolks:voice_ts3', 'teamspeak:latest']),
+      './ts3server default_voice_port={{SERVER_PORT}} query_port={{QUERY_PORT}} filetransfer_port={{FILE_TRANSFER}} license_accepted=1',
+      '^C',
+      '{}',
+      JSON.stringify([
+        { name: 'ServerQuery Port', description: 'TCP port for TS3 ServerQuery admin console', env_variable: 'QUERY_PORT', default_value: '10011', rules: 'required|integer' },
+        { name: 'File Transfer Port', description: 'TCP port for channel file transfers', env_variable: 'FILE_TRANSFER', default_value: '30033', rules: 'required|integer' },
+      ]),
+      JSON.stringify({
+        'ts3server.ini': 'voice_ip=0.0.0.0\ndefault_voice_port=9987\n',
+      }),
+      9987, 512, 100, 4096
+    );
+  }
+
+  const hasMumble = db.prepare("SELECT id FROM eggs WHERE slug = 'voice-mumble'").get();
+  if (!hasMumble) {
+    db.prepare(`
+      INSERT OR IGNORE INTO eggs (
+        nest_id, uuid, slug, name, description, author, docker_image, docker_images_json,
+        startup_command, stop_command, config_files_json, variables_json, default_files_json,
+        default_port, default_memory_mb, default_cpu_percent, default_disk_mb
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      voiceNest.id,
+      generateLongUuid(),
+      'voice-mumble',
+      'Mumble Server (Murmur)',
+      'Open-source, low-latency, high-quality encrypted voice chat server',
+      'support@tigercloud.io',
+      'mumblevoip/mumble-server:latest',
+      JSON.stringify(['mumblevoip/mumble-server:latest', 'ghcr.io/pterodactyl/yolks:voice_mumble']),
+      'murmurd -fg -ini murmur.ini',
+      '^C',
+      JSON.stringify({ 'murmur.ini': { parser: 'ini', find: { port: '{{SERVER_PORT}}', users: '{{MAX_USERS}}' } } }),
+      JSON.stringify([
+        { name: 'Max Users', description: 'Maximum concurrent connected voice users', env_variable: 'MAX_USERS', default_value: '100', rules: 'required|integer' },
+        { name: 'Server Password', description: 'Optional join password for private rooms', env_variable: 'SERVER_PASSWORD', default_value: '', rules: 'nullable|string' },
+      ]),
+      JSON.stringify({
+        'murmur.ini': 'port=64738\nusers=100\nwelcometext="Welcome to TigerCloud Mumble Voice"\n',
+      }),
+      64738, 256, 50, 2048
+    );
+  }
 }
 
 export function getEggBySlugOrId(eggKey: string | number): DbEgg | undefined {

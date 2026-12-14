@@ -69,6 +69,8 @@ async function startPanelServer() {
     tunnels.shutdown();
     runtime.shutdown();
     httpServer.close(() => process.exit(0));
+    httpServer.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 1500).unref();
   };
   process.on('SIGTERM', handleShutdown);
   process.on('SIGINT', handleShutdown);

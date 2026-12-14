@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
@@ -6,10 +7,168 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+/* ============================================================================
+ * TIGERCLOUD 5-THEME LIVE ENGINE (CSS Custom Properties)
+ * 1. cyber (Default)  2. pterodactyl  3. emerald  4. royal  5. light
+ * ============================================================================ */
+
+:root,
+[data-theme="cyber"] {
+  --tc-bg: #070B14;
+  --tc-sidebar: #0B1120;
+  --tc-topbar: rgba(11, 17, 32, 0.9);
+  --tc-card: #0F172A;
+  --tc-surface: #111C33;
+  --tc-input: #080E1A;
+  --tc-console: #050810;
+  --tc-console-text: #E2E8F0;
+  --tc-border: #1E293B;
+  --tc-border-subtle: rgba(30, 41, 59, 0.7);
+  --tc-text: #F8FAFC;
+  --tc-text-secondary: #CBD5E1;
+  --tc-text-muted: #94A3B8;
+  --tc-accent: #00F0FF;
+  --tc-accent-hover: #38F5FF;
+  --tc-accent-fg: #06101B;
+  --tc-accent-soft: rgba(0, 240, 255, 0.12);
+  --tc-accent-border: rgba(0, 240, 255, 0.35);
+  --tc-accent-2: #3B82F6;
+  --tc-gold: #F59E0B;
+  --tc-gold-soft: rgba(245, 158, 11, 0.14);
+  --tc-chart-grid: rgba(148, 163, 184, 0.14);
+  --tc-scroll-track: #070B14;
+  --tc-scroll-thumb: #1E293B;
+  --tc-scroll-hover: #334155;
+  color-scheme: dark;
+}
+
+[data-theme="pterodactyl"] {
+  --tc-bg: #141A21;
+  --tc-sidebar: #182029;
+  --tc-topbar: rgba(24, 32, 41, 0.92);
+  --tc-card: #1E2630;
+  --tc-surface: #232D3A;
+  --tc-input: #141A21;
+  --tc-console: #0F141A;
+  --tc-console-text: #E2E8F0;
+  --tc-border: #293542;
+  --tc-border-subtle: rgba(41, 53, 66, 0.75);
+  --tc-text: #F1F5F9;
+  --tc-text-secondary: #CBD5E1;
+  --tc-text-muted: #8FA1B3;
+  --tc-accent: #0070F3;
+  --tc-accent-hover: #2585F5;
+  --tc-accent-fg: #FFFFFF;
+  --tc-accent-soft: rgba(0, 112, 243, 0.16);
+  --tc-accent-border: rgba(0, 112, 243, 0.42);
+  --tc-accent-2: #38BDF8;
+  --tc-gold: #F59E0B;
+  --tc-gold-soft: rgba(245, 158, 11, 0.14);
+  --tc-chart-grid: rgba(143, 161, 179, 0.15);
+  --tc-scroll-track: #141A21;
+  --tc-scroll-thumb: #293542;
+  --tc-scroll-hover: #3B4B5E;
+  color-scheme: dark;
+}
+
+[data-theme="emerald"] {
+  --tc-bg: #050A07;
+  --tc-sidebar: #08100B;
+  --tc-topbar: rgba(8, 16, 11, 0.92);
+  --tc-card: #0B140E;
+  --tc-surface: #101D15;
+  --tc-input: #060C08;
+  --tc-console: #030704;
+  --tc-console-text: #D1FAE5;
+  --tc-border: #173022;
+  --tc-border-subtle: rgba(23, 48, 34, 0.8);
+  --tc-text: #ECFDF5;
+  --tc-text-secondary: #A7F3D0;
+  --tc-text-muted: #6EE7B7;
+  --tc-accent: #10B981;
+  --tc-accent-hover: #00FF66;
+  --tc-accent-fg: #03150C;
+  --tc-accent-soft: rgba(16, 185, 129, 0.15);
+  --tc-accent-border: rgba(0, 255, 102, 0.35);
+  --tc-accent-2: #00FF66;
+  --tc-gold: #FBBF24;
+  --tc-gold-soft: rgba(251, 191, 36, 0.14);
+  --tc-chart-grid: rgba(16, 185, 129, 0.16);
+  --tc-scroll-track: #050A07;
+  --tc-scroll-thumb: #173022;
+  --tc-scroll-hover: #214531;
+  color-scheme: dark;
+}
+
+[data-theme="royal"] {
+  --tc-bg: #0C0A09;
+  --tc-sidebar: #141110;
+  --tc-topbar: rgba(20, 17, 16, 0.92);
+  --tc-card: #1C1917;
+  --tc-surface: #26221F;
+  --tc-input: #110E0D;
+  --tc-console: #090807;
+  --tc-console-text: #F5F5F4;
+  --tc-border: #2E2925;
+  --tc-border-subtle: rgba(46, 41, 37, 0.8);
+  --tc-text: #FAFAF9;
+  --tc-text-secondary: #E7E5E4;
+  --tc-text-muted: #A8A29E;
+  --tc-accent: #F59E0B;
+  --tc-accent-hover: #FFD700;
+  --tc-accent-fg: #140E05;
+  --tc-accent-soft: rgba(245, 158, 11, 0.16);
+  --tc-accent-border: rgba(255, 215, 0, 0.38);
+  --tc-accent-2: #FFD700;
+  --tc-gold: #FFD700;
+  --tc-gold-soft: rgba(255, 215, 0, 0.14);
+  --tc-chart-grid: rgba(168, 162, 158, 0.16);
+  --tc-scroll-track: #0C0A09;
+  --tc-scroll-thumb: #2E2925;
+  --tc-scroll-hover: #443D38;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --tc-bg: #F8FAFC;
+  --tc-sidebar: #FFFFFF;
+  --tc-topbar: rgba(255, 255, 255, 0.92);
+  --tc-card: #FFFFFF;
+  --tc-surface: #F1F5F9;
+  --tc-input: #FFFFFF;
+  --tc-console: #0F172A;
+  --tc-console-text: #E2E8F0;
+  --tc-border: #E2E8F0;
+  --tc-border-subtle: #E2E8F0;
+  --tc-text: #0F172A;
+  --tc-text-secondary: #334155;
+  --tc-text-muted: #64748B;
+  --tc-accent: #0284C7;
+  --tc-accent-hover: #0369A1;
+  --tc-accent-fg: #FFFFFF;
+  --tc-accent-soft: rgba(2, 132, 199, 0.1);
+  --tc-accent-border: rgba(2, 132, 199, 0.35);
+  --tc-accent-2: #0EA5E9;
+  --tc-gold: #B45309;
+  --tc-gold-soft: rgba(217, 119, 6, 0.12);
+  --tc-chart-grid: rgba(100, 116, 139, 0.18);
+  --tc-scroll-track: #F1F5F9;
+  --tc-scroll-thumb: #CBD5E1;
+  --tc-scroll-hover: #94A3B8;
+  color-scheme: light;
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
-    color-scheme: dark;
+    background-color: var(--tc-bg);
+    color: var(--tc-text);
+  }
+
+  body {
+    background-color: var(--tc-bg);
+    color: var(--tc-text);
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   h1, h2, h3, h4 {
@@ -18,21 +177,105 @@
   }
 }
 
-/* Custom sleek dark scrollbar for console and file editor */
+/* Semantic surface classes powered by live theme tokens */
+.tc-card {
+  background-color: var(--tc-card);
+  border: 1px solid var(--tc-border);
+  color: var(--tc-text);
+}
+
+.tc-surface {
+  background-color: var(--tc-surface);
+  border: 1px solid var(--tc-border);
+  color: var(--tc-text);
+}
+
+.tc-input {
+  background-color: var(--tc-input);
+  border: 1px solid var(--tc-border);
+  color: var(--tc-text);
+}
+
+.tc-input:focus {
+  outline: none;
+  border-color: var(--tc-accent);
+}
+
+.tc-btn-primary {
+  background-color: var(--tc-accent);
+  color: var(--tc-accent-fg);
+  font-weight: 700;
+}
+
+.tc-btn-primary:hover {
+  background-color: var(--tc-accent-hover);
+}
+
+/* Light-mode readable surface harmonization for legacy dark-first sub-views */
+[data-theme="light"] .tc-legacy-surface {
+  color: #0F172A;
+}
+
+[data-theme="light"] .tc-legacy-surface [class*="bg-[#111827]"],
+[data-theme="light"] .tc-legacy-surface [class*="bg-[#0D1322]"],
+[data-theme="light"] .tc-legacy-surface [class*="bg-[#0F172A]"] {
+  background-color: #FFFFFF;
+}
+
+[data-theme="light"] .tc-legacy-surface [class*="bg-[#0B0F19]"],
+[data-theme="light"] .tc-legacy-surface [class*="bg-[#070B14]"] {
+  background-color: #F1F5F9;
+}
+
+[data-theme="light"] .tc-legacy-surface [class*="border-slate-800"],
+[data-theme="light"] .tc-legacy-surface [class*="border-slate-700"] {
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] .tc-legacy-surface .text-white:not(.tc-keep-white) {
+  color: #0F172A;
+}
+
+[data-theme="light"] .tc-legacy-surface .text-slate-100,
+[data-theme="light"] .tc-legacy-surface .text-slate-200 {
+  color: #1E293B;
+}
+
+[data-theme="light"] .tc-legacy-surface .text-slate-300,
+[data-theme="light"] .tc-legacy-surface .text-slate-400 {
+  color: #475569;
+}
+
+[data-theme="light"] .tc-legacy-surface .text-\[\#00F0FF\] {
+  color: #0284C7;
+}
+
+[data-theme="light"] .tc-legacy-surface .bg-\[\#00F0FF\] {
+  background-color: #0284C7;
+  color: #FFFFFF;
+}
+
+/* Preserve dark console legibility even in Arctic Clean Light mode */
+[data-theme="light"] .tc-console-preserve,
+[data-theme="light"] .tc-console-preserve * {
+  color: inherit;
+}
+
+/* Theme-aware scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0B0F19;
+  background: var(--tc-scroll-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1E293B;
+  background: var(--tc-scroll-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: var(--tc-scroll-hover);
 }

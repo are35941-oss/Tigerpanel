@@ -1,5 +1,11 @@
 export type UserRole = 'OWNER' | 'ADMIN' | 'USER';
 
+export type ThemeId = 'cyber' | 'pterodactyl' | 'emerald' | 'royal' | 'light';
+
+export type ApplicationApiResource = 'servers' | 'nodes' | 'users' | 'locations' | 'eggs';
+export type ApplicationApiLevel = 'none' | 'read' | 'read_write';
+export type ApplicationApiPermissions = Record<ApplicationApiResource, ApplicationApiLevel>;
+
 export type SubuserPermission =
   | 'console.read'
   | 'console.write'
@@ -21,6 +27,7 @@ export interface User {
   role: UserRole;
   is_owner: boolean;
   totp_enabled: boolean;
+  theme?: ThemeId;
   created_at: string;
   server_count?: number;
 }
@@ -31,6 +38,45 @@ export interface ApiKeyItem {
   description: string;
   allowed_ips: string;
   last_used_at: string | null;
+  created_at: string;
+}
+
+export interface ApplicationApiKeyItem {
+  id: number;
+  identifier: string;
+  memo: string;
+  permissions: ApplicationApiPermissions;
+  last_used_at: string | null;
+  created_at: string;
+  creator_username?: string;
+}
+
+export interface DatabaseHostItem {
+  id: number;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+  max_databases: number;
+  node_id: number | null;
+  node_name?: string | null;
+  database_count: number;
+  created_at: string;
+}
+
+export interface MountItem {
+  id: number;
+  uuid: string;
+  name: string;
+  description: string;
+  source_path: string;
+  target_path: string;
+  read_only: boolean;
+  user_mountable: boolean;
+  egg_ids: number[];
+  node_ids: number[];
+  server_count: number;
   created_at: string;
 }
 
@@ -81,7 +127,20 @@ export interface CloudflaredStatus {
 }
 
 export interface PanelSettingsData {
+  panel_name: string;
+  panel_logo_url: string;
+  default_theme: ThemeId;
+  registration_enabled: boolean;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_username: string;
+  has_smtp_password: boolean;
+  smtp_encryption: 'tls' | 'ssl' | 'none';
+  smtp_from_address: string;
+  smtp_from_name: string;
   panel_domain: string;
+  default_daemon_port: number;
+  tunnels_enabled: boolean;
   has_cloudflared_token: boolean;
   cloudflared_token_preview: string;
   cloudflared: CloudflaredStatus;
@@ -155,6 +214,8 @@ export interface EggItem {
   docker_image: string;
   docker_images: string[];
   startup_command: string;
+  stop_command?: string;
+  log_config?: Record<string, unknown>;
   config_files: Record<string, unknown>;
   variables: EggVariable[];
   default_port: number;
@@ -177,6 +238,7 @@ export interface LocationItem {
   short_code: string;
   description: string;
   node_count?: number;
+  server_count?: number;
   created_at: string;
 }
 
@@ -194,6 +256,7 @@ export interface NodeAllocation {
 
 export interface NodeItem {
   id: number;
+  node_slug?: string;
   name: string;
   location_id: number | null;
   location: string;
@@ -234,8 +297,11 @@ export interface ServerItem {
   ip_address: string;
   port: number;
   memory_mb: number;
+  swap_mb?: number;
+  io_weight?: number;
   cpu_percent: number;
   disk_mb: number;
+  allocation_limit?: number;
   database_limit: number;
   backup_limit: number;
   egg: string;
@@ -348,6 +414,9 @@ export interface AdminOverview {
   onlineNodes: number;
   nestsCount: number;
   eggsCount: number;
+  mountsCount?: number;
+  databaseHostsCount?: number;
+  apiKeysCount?: number;
   serversCount: number;
   onlineServers: number;
   suspendedServers: number;
@@ -362,6 +431,7 @@ export interface AdminOverview {
     dockerInfo: string;
   };
   panelVersion: string;
+  upToDate?: boolean;
   nodeRuntime: string;
   uptimeSec: number;
 }

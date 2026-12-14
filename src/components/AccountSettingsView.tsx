@@ -5,6 +5,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Palette,
   Plus,
   QrCode,
   ShieldAlert,
@@ -14,6 +15,7 @@ import {
 import { apiRequest } from '../lib/api';
 import { ApiKeyItem, User } from '../types';
 import { RoleBadge } from './BrandMark';
+import { useTheme } from './ThemeProvider';
 import { useToast } from './ToastProvider';
 
 interface AccountSettingsViewProps {
@@ -24,6 +26,7 @@ interface AccountSettingsViewProps {
 
 export function AccountSettingsView({ token, user, onUserUpdated }: AccountSettingsViewProps) {
   const { notify } = useToast();
+  const { theme, themes, setTheme } = useTheme();
 
   // Email update
   const [newEmail, setNewEmail] = useState(user.email);
@@ -217,10 +220,69 @@ export function AccountSettingsView({ token, user, onUserUpdated }: AccountSetti
             <RoleBadge role={user.role} isOwner={user.is_owner} />
           </div>
           <p className="text-sm text-slate-400 mt-1">
-            Manage credentials, TOTP two-factor authentication, and personal Client API keys.
+            Manage panel appearance, credentials, TOTP two-factor authentication, and personal Client API keys.
           </p>
         </div>
       </div>
+
+      {/* 1-Click 5-Theme Switcher Card */}
+      <section className="tc-card rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--tc-border)' }}>
+          <div className="flex items-center gap-2.5">
+            <Palette className="w-4 h-4" style={{ color: 'var(--tc-accent)' }} aria-hidden="true" />
+            <h2 className="font-display text-base font-semibold">Interface Theme Palette</h2>
+          </div>
+          <span className="text-xs" style={{ color: 'var(--tc-text-muted)' }}>
+            Switches live without reload & syncs to your account profile
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          {themes.map((t) => {
+            const active = theme === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setTheme(t.id, token);
+                  onUserUpdated({ ...user, theme: t.id });
+                  notify(`Switched theme to ${t.name}.`, 'success');
+                }}
+                className="group text-left rounded-xl p-3.5 transition-all border"
+                style={{
+                  backgroundColor: active ? 'var(--tc-accent-soft)' : 'var(--tc-surface)',
+                  borderColor: active ? 'var(--tc-accent)' : 'var(--tc-border)',
+                }}
+              >
+                <div
+                  className="h-12 rounded-lg p-2 mb-3 flex items-end justify-between border"
+                  style={{ backgroundColor: t.swatches[0], borderColor: 'rgba(148,163,184,0.22)' }}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-4 w-7 rounded" style={{ backgroundColor: t.swatches[1] }} />
+                    <span className="h-4 w-4 rounded-full" style={{ backgroundColor: t.swatches[2] }} />
+                  </div>
+                  {active && (
+                    <span
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                      style={{ backgroundColor: t.swatches[2], color: t.isDark ? '#050810' : '#FFFFFF' }}
+                    >
+                      <Check className="h-3 w-3" />
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs font-bold leading-snug" style={{ color: 'var(--tc-text)' }}>
+                  {t.name}
+                </div>
+                <div className="text-[11px] mt-0.5 leading-snug" style={{ color: 'var(--tc-text-muted)' }}>
+                  {t.subtitle}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Email + Password row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

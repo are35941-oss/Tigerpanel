@@ -20,20 +20,24 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { LocationItem, NodeAllocation, NodeItem } from '../types';
+import { LocationItem, NodeAllocation, NodeItem, ServerItem } from '../types';
 import { useToast } from './ToastProvider';
 
 interface AdminNodesSectionProps {
   token: string;
   nodes: NodeItem[];
   locations: LocationItem[];
+  servers?: ServerItem[];
   onRefresh: () => void;
+  onOpenServer?: (serverId: number) => void;
 }
 
 export function AdminNodesSection({
   token,
   nodes,
+  servers = [],
   onRefresh,
+  onOpenServer,
 }: AdminNodesSectionProps) {
   const { notify } = useToast();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -79,9 +83,23 @@ export function AdminNodesSection({
     return 'https://YOUR_PANEL_URL';
   }, []);
 
+  const nextAvailableDaemonPort = useMemo(() => {
+    const used = new Set(nodes.map((n) => Number(n.daemon_port) || 1020));
+    let port = 1020;
+    while (used.has(port) && port < 65535) {
+      port += 1;
+    }
+    return port;
+  }, [nodes]);
+
+  // Pterodactyl 5-tab Node Detail panel
+  const [inspectNodeId, setInspectNodeId] = useState<number | null>(null);
+  const [inspectTab, setInspectTab] = useState<'about' | 'settings' | 'configuration' | 'allocation' | 'servers'>('about');
+
   const buildConnectCommand = (node: NodeItem) => {
-    const portFlag = node.daemon_port && node.daemon_port !== 1020 ? ` --port=${node.daemon_port}` : '';
-    const base = `sudo bash setup.sh --daemon --panel="${panelOrigin}" --token="${node.daemon_token}"${portFlag}`;
+    const port = node.daemon_port || 1020;
+    const slug = node.node_slug || `node-${node.id}`;
+    const base = `bash <(curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigerpanel/main/setup.sh) --daemon --panel="${panelOrigin}" --token="${node.daemon_token}" --port="${port}" --name="${slug}"`;
     const recentCf = recentCfTokens[node.id];
     if (recentCf) {
       return `${base} --cf-token="${recentCf}"`;
@@ -118,7 +136,7 @@ export function AdminNodesSection({
     setFqdn('');
     setSubdomain('');
     setScheme('https');
-    setDaemonPort(1020);
+    setDaemonPort(nextAvailableDaemonPort);
     setDaemonPortLocked(true);
     setMemoryMb(8192);
     setDiskMb(50000);
@@ -138,7 +156,7 @@ export function AdminNodesSection({
     setFqdn('');
     setSubdomain('');
     setScheme('https');
-    setDaemonPort(1020);
+    setDaemonPort(nextAvailableDaemonPort);
     setDaemonPortLocked(true);
     setMemoryMb(8192);
     setDiskMb(50000);
@@ -531,19 +549,23 @@ export function AdminNodesSection({
                   type="button"
                   onClick={() => {
                     if (!daemonPortLocked) {
-                      setDaemonPort(1020);
+                      setDaemonPort(editingNodeId ? daemonPort || 1020 : nextAvailableDaemonPort);
                       setDaemonPortLocked(true);
                     } else {
                       setDaemonPortLocked(false);
                     }
                   }}
-                  title={daemonPortLocked ? 'Locked to default Port 1020 (click to unlock)' : 'Reset & lock to Port 1020'}
+                  title={
+                    daemonPortLocked
+                      ? `Auto-assigned Port ${daemonPort} (click to edit manually)`
+                      : `Lock to auto-assigned Port ${nextAvailableDaemonPort}`
+                  }
                   className="inline-flex items-center gap-1 text-[10px] font-mono text-[#00F0FF] hover:text-white cursor-pointer"
                 >
                   {daemonPortLocked ? (
                     <>
                       <Lock className="w-3 h-3" />
-                      1020
+                      Auto {daemonPort}
                     </>
                   ) : (
                     <>
@@ -556,6 +578,8 @@ export function AdminNodesSection({
               <input
                 id="node-daemon-port"
                 type="number"
+                min={1020}
+                max={65535}
                 readOnly={daemonPortLocked}
                 value={daemonPort}
                 onChange={(e) => setDaemonPort(Number(e.target.value))}
@@ -730,12 +754,18 @@ export function AdminNodesSection({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                Run this single command on your Ubuntu/Debian VPS (
-                <code className="font-mono text-slate-300">{connectNode.fqdn}</code>). It installs
-                Docker &amp; <code className="font-mono text-slate-300">cloudflared</code>, saves{' '}
-                <code className="font-mono text-slate-300">.env.daemon</code>, starts PM2, and turns
-                this node <span className="text-emerald-400 font-medium">ONLINE</span> within 3
-                seconds.
+                Run this single command on any VPS, Docker container, Codespace, or Proot environment
+                (zero <code className="font-mono text-slate-300">systemd</code> required). It saves{' '}
+                <code className="font-mono text-slate-300">
+                  /opt/tigercloud/nodes/{connectNode.node_slug || `node-${connectNode.id}`}.env
+                </code>
+                , starts PM2 process{' '}
+                <code className="font-mono text-[#00F0FF]">
+                  tigercloud-daemon-{connectNode.node_slug || `node-${connectNode.id}`}
+                </code>{' '}
+                (with automatic <code className="font-mono text-slate-300">nohup</code> fallback),
+                and turns this node <span className="text-emerald-400 font-medium">ONLINE</span>{' '}
+                within 3 seconds.
                 {connectNode.has_cloudflared_token && !recentCfTokens[connectNode.id] && (
                   <> Your saved Cloudflared Tunnel token will auto-sync automatically on connect.</>
                 )}
@@ -785,6 +815,18 @@ export function AdminNodesSection({
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
+              <span>
+                PM2:{' '}
+                <span className="text-emerald-300">
+                  tigercloud-daemon-{connectNode.node_slug || `node-${connectNode.id}`}
+                </span>
+              </span>
+              <span>
+                Volumes:{' '}
+                <span className="text-slate-200">
+                  /var/lib/tigercloud/volumes/{connectNode.node_slug || `node-${connectNode.id}`}/
+                </span>
+              </span>
               <span>
                 Endpoint: <span className="text-[#00F0FF]">{getNodeEndpointUrl(connectNode)}</span>
               </span>
@@ -869,7 +911,16 @@ export function AdminNodesSection({
                           isOnline ? 'text-emerald-400' : 'text-[#FFD700]'
                         }`}
                       />
-                      <h3 className="font-display text-sm font-semibold text-white">{n.name}</h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectNodeId(inspectNodeId === n.id ? null : n.id);
+                          setInspectTab('about');
+                        }}
+                        className="font-display text-sm font-semibold text-white hover:underline text-left cursor-pointer"
+                      >
+                        {n.name}
+                      </button>
                       <span
                         data-testid={`node-status-${n.id}`}
                         className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono font-bold tracking-wider uppercase border ${
@@ -1040,8 +1091,19 @@ export function AdminNodesSection({
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setInspectNodeId(inspectNodeId === n.id ? null : n.id);
+                        setInspectTab('about');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-200 hover:border-[#00F0FF] hover:text-[#00F0FF] cursor-pointer whitespace-nowrap"
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                      {inspectNodeId === n.id ? 'Close Tabs' : 'Node Tabs'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openAllocations(n)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-200 hover:border-[#00F0FF] hover:text-[#00F0FF] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-200 hover:border-[#00F0FF] hover:text-[#00F0FF] cursor-pointer whitespace-nowrap"
                     >
                       <Network className="w-3.5 h-3.5" />
                       Ports / Allocations
@@ -1230,6 +1292,205 @@ export function AdminNodesSection({
           </div>
         </div>
       )}
+
+      {/* Pterodactyl 5-Tab Node Detail View (About, Settings, Configuration, Allocation, Servers) */}
+      {inspectNodeId && (() => {
+        const node = nodes.find((x) => x.id === inspectNodeId);
+        if (!node) return null;
+        const isOnline = Boolean(node.daemonStatus?.isOnline);
+        const nodeServers = servers.filter((s) => s.node_id === node.id);
+        const cpuPct = Math.min(100, Math.round(node.daemonStatus?.cpuLoadPercent ?? 0));
+        const ramUsed = node.daemonStatus?.memUsedMb ?? node.allocated_memory_mb ?? 0;
+        const ramTotal = node.daemonStatus?.memTotalMb || node.memory_mb || 1;
+        const ramPct = Math.min(100, Math.round((ramUsed / ramTotal) * 100));
+        const diskUsed = node.daemonStatus?.diskUsedMb ?? node.allocated_disk_mb ?? 0;
+        const diskTotal = node.daemonStatus?.diskTotalMb || node.disk_mb || 1;
+        const diskPct = Math.min(100, Math.round((diskUsed / diskTotal) * 100));
+        const nodeCmd = buildConnectCommand(node);
+
+        return (
+          <div className="tc-card rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3" style={{ borderColor: 'var(--tc-border)' }}>
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={`h-2.5 w-2.5 rounded-full ${isOnline ? 'bg-emerald-400' : 'bg-rose-500'}`}
+                    title={isOnline ? 'Daemon Heartbeat Online' : 'Daemon Heartbeat Offline'}
+                  />
+                  <h2 className="font-display text-lg font-bold">{node.name} — Node Overview</h2>
+                  <span className="text-xs font-mono px-2 py-0.5 rounded tc-surface">
+                    {getNodeEndpointUrl(node)}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectNodeId(null)}
+                className="p-1.5 rounded-lg tc-surface"
+                aria-label="Close node detail view"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: 'about', label: 'About' },
+                  { id: 'settings', label: 'Settings' },
+                  { id: 'configuration', label: 'Configuration' },
+                  { id: 'allocation', label: 'Allocation' },
+                  { id: 'servers', label: `Servers (${nodeServers.length})` },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setInspectTab(t.id);
+                    if (t.id === 'allocation') openAllocations(node);
+                  }}
+                  className="px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap border"
+                  style={{
+                    backgroundColor: inspectTab === t.id ? 'var(--tc-accent-soft)' : 'var(--tc-surface)',
+                    borderColor: inspectTab === t.id ? 'var(--tc-accent)' : 'var(--tc-border)',
+                    color: inspectTab === t.id ? 'var(--tc-accent)' : 'var(--tc-text-secondary)',
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {inspectTab === 'about' && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="tc-surface rounded-xl p-4 space-y-2">
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span>Live CPU Load</span>
+                    <span className="font-mono tabular-nums">{cpuPct}% ({node.daemonStatus?.cpuCount ?? 0} Cores)</span>
+                  </div>
+                  <div className="h-2 rounded-full overflow-hidden bg-black/25">
+                    <div className="h-full rounded-full" style={{ width: `${cpuPct}%`, backgroundColor: 'var(--tc-accent)' }} />
+                  </div>
+                </div>
+                <div className="tc-surface rounded-xl p-4 space-y-2">
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span>Memory Usage</span>
+                    <span className="font-mono tabular-nums">{ramUsed} / {ramTotal} MB ({ramPct}%)</span>
+                  </div>
+                  <div className="h-2 rounded-full overflow-hidden bg-black/25">
+                    <div className="h-full rounded-full bg-emerald-400" style={{ width: `${ramPct}%` }} />
+                  </div>
+                </div>
+                <div className="tc-surface rounded-xl p-4 space-y-2">
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span>Disk Storage</span>
+                    <span className="font-mono tabular-nums">{diskUsed} / {diskTotal} MB ({diskPct}%)</span>
+                  </div>
+                  <div className="h-2 rounded-full overflow-hidden bg-black/25">
+                    <div className="h-full rounded-full" style={{ width: `${diskPct}%`, backgroundColor: 'var(--tc-accent-2)' }} />
+                  </div>
+                </div>
+                <div className="md:col-span-3 tc-surface rounded-xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                  <div><span className="opacity-60 block">Heartbeat</span>{isOnline ? 'ONLINE (Live)' : 'OFFLINE'}</div>
+                  <div><span className="opacity-60 block">Daemon Port</span>{node.daemon_port || 1020}</div>
+                  <div><span className="opacity-60 block">Subdomain</span>{node.subdomain || node.fqdn}</div>
+                  <div><span className="opacity-60 block">Cloudflared</span>{node.daemonStatus?.cloudflaredActive ? 'Active' : node.has_cloudflared_token ? 'Configured' : 'Not Set'}</div>
+                </div>
+              </div>
+            )}
+
+            {inspectTab === 'settings' && (
+              <div className="tc-surface rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="text-xs space-y-1">
+                  <div className="font-bold text-sm">Node Configuration & Tunnel Settings</div>
+                  <p style={{ color: 'var(--tc-text-muted)' }}>
+                    Edit Node Name, Subdomain, Daemon Port ({node.daemon_port || 1020}), RAM/Disk limits, or Cloudflared Tunnel Token.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => startEdit(node)}
+                  className="tc-btn-primary px-4 py-2 rounded-lg text-xs whitespace-nowrap"
+                >
+                  Open Full Node Settings Editor
+                </button>
+              </div>
+            )}
+
+            {inspectTab === 'configuration' && (
+              <div className="tc-surface rounded-xl p-5 space-y-3">
+                <div className="text-xs font-bold">1-Click Multi-Node Auto-Connect Command (No config.yml required)</div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <code className="flex-1 p-3 rounded-lg font-mono text-xs break-all tc-input">{nodeCmd}</code>
+                  <button
+                    type="button"
+                    onClick={() => copyText(`detail-cmd-${node.id}`, `Connect command (${node.name})`, nodeCmd)}
+                    className="tc-btn-primary px-4 py-2 rounded-lg text-xs whitespace-nowrap shrink-0"
+                  >
+                    {copiedId === `detail-cmd-${node.id}` ? 'Copied!' : 'Copy Command'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inspectTab === 'allocation' && (
+              <div className="tc-surface rounded-xl p-4 text-xs">
+                Port Allocations manager is open above for <strong>{node.name}</strong> ({node.free_allocations ?? 0} free / {node.total_allocations ?? 0} total).
+              </div>
+            )}
+
+            {inspectTab === 'servers' && (
+              <div className="overflow-x-auto rounded-xl border" style={{ borderColor: 'var(--tc-border)' }}>
+                <table className="w-full text-left text-xs">
+                  <thead style={{ backgroundColor: 'var(--tc-surface)', color: 'var(--tc-text-muted)' }}>
+                    <tr>
+                      <th className="px-4 py-2.5">Server</th>
+                      <th className="px-4 py-2.5">Owner</th>
+                      <th className="px-4 py-2.5">Join Address</th>
+                      <th className="px-4 py-2.5">Resources</th>
+                      <th className="px-4 py-2.5 text-right">Console</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y" style={{ borderColor: 'var(--tc-border)' }}>
+                    {nodeServers.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-6 text-center" style={{ color: 'var(--tc-text-muted)' }}>
+                          No servers deployed on this node yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      nodeServers.map((s) => (
+                        <tr key={s.id}>
+                          <td className="px-4 py-2.5 font-bold">{s.name}</td>
+                          <td className="px-4 py-2.5">{s.owner_username}</td>
+                          <td className="px-4 py-2.5 font-mono" style={{ color: 'var(--tc-accent)' }}>
+                            {s.join_address ?? `${s.ip_address}:${s.port}`}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono tabular-nums">
+                            {s.memory_mb} MB · {s.cpu_percent}%
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            {onOpenServer && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenServer(s.id)}
+                                className="px-2.5 py-1 rounded tc-btn-primary text-[11px]"
+                              >
+                                Open
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

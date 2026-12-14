@@ -3,14 +3,18 @@ import jwt from 'jsonwebtoken';
 import { db, DbUser, ServerWithMeta } from './db';
 import {
   ALL_SUBUSER_PERMISSIONS,
+  ApplicationApiPermissions,
+  checkApplicationApiPermission,
   hashApiKey,
   hasServerPermission,
   isPrivilegedRole,
+  normalizeApplicationApiPermissions,
   SubuserPermission,
 } from './security';
 
 export interface AuthedRequest extends Request {
   user?: DbUser;
+  appApiPermissions?: ApplicationApiPermissions;
 }
 
 export function createAuthMiddleware(jwtSecret: string) {
@@ -25,6 +29,34 @@ export function createAuthMiddleware(jwtSecret: string) {
       return;
     }
     const token = header.slice('Bearer '.length).trim();
+
+    // Support Pterodactyl Application API keys (ptla_...) for admin automation
+    if (token.startsWith('ptla_')) {
+      const keyHash = hashApiKey(token);
+      const keyRow = db
+        .prepare('SELECT id, user_id, permissions_json FROM application_api_keys WHERE key_hash = ?')
+        .get(keyHash) as { id: number; user_id: number; permissions_json: string } | undefined;
+      if (!keyRow) {
+        res.status(401).json({ error: 'Invalid or revoked Application API key.' });
+        return;
+      }
+      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(keyRow.user_id) as DbUser | undefined;
+      if (!user || !isPrivilegedRole(user.role)) {
+        res.status(403).json({ error: 'Application API key owner no longer holds admin privileges.' });
+        return;
+      }
+      db.prepare("UPDATE application_api_keys SET last_used_at = datetime('now') WHERE id = ?").run(keyRow.id);
+      let parsedPerms: unknown = {};
+      try {
+        parsedPerms = JSON.parse(keyRow.permissions_json || '{}');
+      } catch {
+        parsedPerms = {};
+      }
+      req.user = user;
+      req.appApiPermissions = normalizeApplicationApiPermissions(parsedPerms);
+      next();
+      return;
+    }
 
     // Support both Pterodactyl-style Client API keys (ptlc_...) and session JWTs
     if (token.startsWith('ptlc_')) {
@@ -65,6 +97,13 @@ export function createAuthMiddleware(jwtSecret: string) {
     if (!req.user || !isPrivilegedRole(req.user.role)) {
       res.status(403).json({ error: 'Administrator or Owner privileges required.' });
       return;
+    }
+    if (req.appApiPermissions) {
+      const check = checkApplicationApiPermission(req.appApiPermissions, req.path, req.method);
+      if (!check.allowed) {
+        res.status(403).json({ error: check.reason ?? 'Insufficient Application API permissions.' });
+        return;
+      }
     }
     next();
   }

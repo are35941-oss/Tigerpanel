@@ -1,307 +1,651 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   Cloud,
-  Eye,
-  EyeOff,
   Globe,
-  Info,
+  Mail,
   RefreshCw,
   Save,
+  Send,
+  Settings,
+  ShieldCheck,
+  Sliders,
   Square,
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { PanelSettingsData } from '../types';
+import { PanelSettingsData, ThemeId } from '../types';
+import { TIGERCLOUD_THEMES } from './ThemeProvider';
 import { useToast } from './ToastProvider';
 
 interface AdminSettingsSectionProps {
   token: string;
+  onSettingsUpdated?: () => void;
 }
 
-export function AdminSettingsSection({ token }: AdminSettingsSectionProps) {
-  const { notify } = useToast();
-  const [settings, setSettings] = useState<PanelSettingsData | null>(null);
-  const [panelDomain, setPanelDomain] = useState('');
-  const [cfToken, setCfToken] = useState('');
-  const [showToken, setShowToken] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [busyAction, setBusyAction] = useState(false);
-  const [initialized, setInitialized] = useState(false);
+type SettingsTab = 'general' | 'mail' | 'advanced';
 
-  const loadSettings = useCallback(
-    async (silent = false) => {
-      try {
-        const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', {
-          token,
-        });
-        setSettings(res.settings);
-        if (!initialized) {
-          setPanelDomain(res.settings.panel_domain || '');
-          setInitialized(true);
-        }
-      } catch (err: unknown) {
-        if (!silent) {
-          notify(err instanceof Error ? err.message : 'Unable to load panel settings.', 'error');
-        }
-      }
-    },
-    [token, notify, initialized]
-  );
+export function AdminSettingsSection({ token, onSettingsUpdated }: AdminSettingsSectionProps) {
+  const { notify } = useToast();
+  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+  const [settings, setSettings] = useState<PanelSettingsData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  // General
+  const [panelName, setPanelName] = useState('TigerCloud Panel');
+  const [panelLogoUrl, setPanelLogoUrl] = useState('');
+  const [defaultTheme, setDefaultTheme] = useState<ThemeId>('cyber');
+  const [registrationEnabled, setRegistrationEnabled] = useState(true);
+
+  // Mail / SMTP
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState(587);
+  const [smtpUsername, setSmtpUsername] = useState('');
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [smtpEncryption, setSmtpEncryption] = useState<'tls' | 'ssl' | 'none'>('tls');
+  const [smtpFromAddress, setSmtpFromAddress] = useState('noreply@tigercloud.io');
+  const [smtpFromName, setSmtpFromName] = useState('TigerCloud Panel');
+  const [testingMail, setTestingMail] = useState(false);
+  const [mailTestResult, setMailTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Advanced / Tunnels
+  const [panelDomain, setPanelDomain] = useState('');
+  const [defaultDaemonPort, setDefaultDaemonPort] = useState(1020);
+  const [tunnelsEnabled, setTunnelsEnabled] = useState(true);
+  const [cfTokenInput, setCfTokenInput] = useState('');
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+
+  const hydrate = (s: PanelSettingsData) => {
+    setSettings(s);
+    setPanelName(s.panel_name || 'TigerCloud Panel');
+    setPanelLogoUrl(s.panel_logo_url || '');
+    setDefaultTheme(s.default_theme || 'cyber');
+    setRegistrationEnabled(s.registration_enabled !== false);
+    setSmtpHost(s.smtp_host || '');
+    setSmtpPort(s.smtp_port || 587);
+    setSmtpUsername(s.smtp_username || '');
+    setSmtpEncryption(s.smtp_encryption || 'tls');
+    setSmtpFromAddress(s.smtp_from_address || 'noreply@tigercloud.io');
+    setSmtpFromName(s.smtp_from_name || 'TigerCloud Panel');
+    setPanelDomain(s.panel_domain || '');
+    setDefaultDaemonPort(s.default_daemon_port || 1020);
+    setTunnelsEnabled(s.tunnels_enabled !== false);
+  };
+
+  const loadSettings = async () => {
+    try {
+      const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', { token });
+      hydrate(res.settings);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to load settings.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     loadSettings();
-    const timer = window.setInterval(() => loadSettings(true), 4000);
-    return () => window.clearInterval(timer);
-  }, [loadSettings]);
+  }, [token]);
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSaveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const body: Record<string, unknown> = {
-        panel_domain: panelDomain.trim(),
-      };
-      if (cfToken.trim()) {
-        body.cloudflared_token = cfToken.trim();
-      }
       const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', {
         method: 'PATCH',
         token,
-        body,
+        body: {
+          panel_name: panelName.trim(),
+          panel_logo_url: panelLogoUrl.trim(),
+          default_theme: defaultTheme,
+          registration_enabled: registrationEnabled,
+        },
       });
-      setSettings(res.settings);
-      setCfToken('');
-      notify('Panel Cloudflared settings saved.', 'success');
+      hydrate(res.settings);
+      onSettingsUpdated?.();
+      notify('General panel settings saved.', 'success');
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Unable to save panel settings.', 'error');
+      notify(err instanceof Error ? err.message : 'Failed to save general settings.', 'error');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleClearToken = async () => {
-    setBusyAction(true);
+  const handleSaveMail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', {
+        method: 'PATCH',
+        token,
+        body: {
+          smtp_host: smtpHost.trim(),
+          smtp_port: Number(smtpPort),
+          smtp_username: smtpUsername.trim(),
+          ...(smtpPassword ? { smtp_password: smtpPassword } : {}),
+          smtp_encryption: smtpEncryption,
+          smtp_from_address: smtpFromAddress.trim(),
+          smtp_from_name: smtpFromName.trim(),
+        },
+      });
+      hydrate(res.settings);
+      setSmtpPassword('');
+      notify('Mail / SMTP configuration saved.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Failed to save SMTP settings.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestMail = async () => {
+    setTestingMail(true);
+    setMailTestResult(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/admin/settings/mail/test', {
+        method: 'POST',
+        token,
+        body: {
+          smtp_host: smtpHost.trim(),
+          smtp_port: Number(smtpPort),
+          smtp_encryption: smtpEncryption,
+        },
+      });
+      setMailTestResult({ ok: true, text: res.message });
+      notify('SMTP connectivity check passed!', 'success');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'SMTP test failed.';
+      setMailTestResult({ ok: false, text: msg });
+      notify(msg, 'error');
+    } finally {
+      setTestingMail(false);
+    }
+  };
+
+  const handleSaveAdvanced = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', {
+        method: 'PATCH',
+        token,
+        body: {
+          panel_domain: panelDomain.trim(),
+          default_daemon_port: Number(defaultDaemonPort),
+          tunnels_enabled: tunnelsEnabled,
+          ...(cfTokenInput.trim() ? { cloudflared_token: cfTokenInput.trim() } : {}),
+        },
+      });
+      hydrate(res.settings);
+      setCfTokenInput('');
+      notify('Advanced & Tunnel settings updated.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Failed to save advanced settings.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestartCf = async () => {
+    setTunnelBusy(true);
+    try {
+      const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings/cloudflared/restart', {
+        method: 'POST',
+        token,
+      });
+      hydrate(res.settings);
+      notify('Cloudflared tunnel restarted.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to restart Cloudflared.', 'error');
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopCf = async () => {
+    setTunnelBusy(true);
+    try {
+      const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings/cloudflared/stop', {
+        method: 'POST',
+        token,
+      });
+      hydrate(res.settings);
+      notify('Cloudflared tunnel stopped.', 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to stop Cloudflared.', 'error');
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleClearCfToken = async () => {
+    setTunnelBusy(true);
     try {
       const res = await apiRequest<{ settings: PanelSettingsData }>('/api/admin/settings', {
         method: 'PATCH',
         token,
         body: { clear_cloudflared_token: true },
       });
-      setSettings(res.settings);
-      setCfToken('');
-      notify('Removed Panel Cloudflared token and stopped tunnel.', 'info');
+      hydrate(res.settings);
+      notify('Cloudflared tunnel token removed.', 'info');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to remove token.', 'error');
     } finally {
-      setBusyAction(false);
+      setTunnelBusy(false);
     }
   };
 
-  const handleTunnelAction = async (action: 'restart' | 'stop') => {
-    setBusyAction(true);
-    try {
-      const res = await apiRequest<{ settings: PanelSettingsData }>(
-        `/api/admin/settings/cloudflared/${action}`,
-        { method: 'POST', token }
-      );
-      setSettings(res.settings);
-      notify(
-        action === 'restart'
-          ? 'Restarting Panel Cloudflared tunnel...'
-          : 'Stopped Panel Cloudflared tunnel.',
-        'info'
-      );
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Action failed.', 'error');
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const cf = settings?.cloudflared;
-  const isActive = Boolean(cf?.active);
+  if (loading) {
+    return (
+      <div className="tc-card rounded-xl p-10 text-center text-sm" style={{ color: 'var(--tc-text-muted)' }}>
+        Loading panel settings...
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      <div className="bg-[#111827] border border-slate-800/90 rounded-xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800/80 pb-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <Cloud className="w-5 h-5 text-[#FFD700]" />
-              <h2 className="font-display text-lg font-semibold text-white">
-                Panel Cloudflared Tunnel &amp; Custom Domain
-              </h2>
-            </div>
-            <p className="text-xs text-slate-400 mt-1">
-              Expose TigerCloud Panel securely on your own custom domain (e.g.{' '}
-              <code className="font-mono text-[#00F0FF]">panel.tigercloud.in</code>) via Cloudflare
-              Zero Trust without opening ports 80 or 443 on your VPS firewall.
-            </p>
-          </div>
+      <div>
+        <h1 className="font-display text-2xl font-bold tracking-tight">Panel Settings</h1>
+        <p className="text-sm mt-1" style={{ color: 'var(--tc-text-muted)' }}>
+          Configure global branding, public registration rules, SMTP mail delivery, and Cloudflare / Playit tunnels.
+        </p>
+      </div>
 
-          <span
-            data-testid="panel-cf-status-badge"
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono font-semibold border self-start sm:self-auto ${
-              isActive
-                ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
-                : cf?.status === 'starting'
-                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isActive
-                  ? 'bg-emerald-400 animate-pulse'
-                  : cf?.status === 'starting'
-                    ? 'bg-amber-400 animate-pulse'
-                    : 'bg-slate-500'
-              }`}
-            />
-            Cloudflared Tunnel: {isActive ? 'Active' : 'Inactive'}
-          </span>
-        </div>
+      {/* 3-Tab Header */}
+      <div className="flex flex-wrap gap-2 border-b pb-3" style={{ borderColor: 'var(--tc-border)' }}>
+        {[
+          { id: 'general' as SettingsTab, label: 'General', icon: Settings },
+          { id: 'mail' as SettingsTab, label: 'Mail / SMTP', icon: Mail },
+          { id: 'advanced' as SettingsTab, label: 'Advanced & Tunnels', icon: Sliders },
+        ].map((t) => {
+          const Icon = t.icon;
+          const active = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border"
+              style={{
+                backgroundColor: active ? 'var(--tc-accent-soft)' : 'var(--tc-surface)',
+                borderColor: active ? 'var(--tc-accent)' : 'var(--tc-border)',
+                color: active ? 'var(--tc-accent)' : 'var(--tc-text-secondary)',
+              }}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
 
-        <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* TAB 1: GENERAL */}
+      {activeTab === 'general' && (
+        <form onSubmit={handleSaveGeneral} className="tc-card rounded-xl p-6 space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div>
-              <label
-                htmlFor="panel-domain"
-                className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
-              >
-                <Globe className="w-3.5 h-3.5 text-[#00F0FF]" />
-                Panel Custom Domain (Optional)
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Panel Name
               </label>
               <input
-                id="panel-domain"
                 type="text"
-                placeholder="panel.tigercloud.in"
-                value={panelDomain}
-                onChange={(e) => setPanelDomain(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00F0FF]"
+                required
+                value={panelName}
+                onChange={(e) => setPanelName(e.target.value)}
+                placeholder="TigerCloud Panel"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm tc-input"
               />
-              <p className="text-[11px] text-slate-500 mt-1">
-                In Cloudflare Zero Trust &rarr; Tunnels &rarr; Public Hostname, route this domain to{' '}
-                <code className="font-mono text-slate-300">http://127.0.0.1:3000</code>.
-              </p>
             </div>
 
             <div>
-              <label
-                htmlFor="panel-cf-token"
-                className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1.5"
-              >
-                <Cloud className="w-3.5 h-3.5 text-[#FFD700]" />
-                Panel Cloudflared Tunnel Token
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Panel Logo URL (Optional)
               </label>
-              <div className="relative">
-                <input
-                  id="panel-cf-token"
-                  type={showToken ? 'text' : 'password'}
-                  autoComplete="off"
-                  placeholder={
-                    settings?.has_cloudflared_token
-                      ? `Saved (${settings.cloudflared_token_preview}) — paste new token to update`
-                      : 'eyJhIjoi... (Paste Cloudflare Tunnel Token)'
-                  }
-                  value={cfToken}
-                  onChange={(e) => setCfToken(e.target.value)}
-                  className="w-full pl-3 pr-10 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 font-mono text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FFD700]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowToken((v) => !v)}
-                  aria-label={showToken ? 'Hide token' : 'Show token'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                >
-                  {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <p className="text-[11px] text-slate-500 mt-1">
-                Stored securely on the server and executed as{' '}
-                <code className="font-mono text-slate-400">
-                  cloudflared tunnel --no-autoupdate run --token &lt;TOKEN&gt;
-                </code>
-                .
-              </p>
+              <input
+                type="text"
+                value={panelLogoUrl}
+                onChange={(e) => setPanelLogoUrl(e.target.value)}
+                placeholder="https://example.com/logo.png (leave blank for default)"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+              />
             </div>
-          </div>
 
-          <div className="rounded-lg bg-[#0B1222] border border-[#00F0FF]/25 p-3.5 flex items-start gap-2.5 text-xs text-slate-300 leading-relaxed">
-            <Info className="w-4 h-4 text-[#00F0FF] shrink-0 mt-0.5" aria-hidden="true" />
             <div>
-              <strong>Zero-Port-Forward Panel Setup:</strong> Create a tunnel in{' '}
-              <span className="text-white">Cloudflare One &rarr; Networks &rarr; Tunnels</span>,
-              copy its token, paste it above, and add a Public Hostname pointing to{' '}
-              <code className="font-mono text-[#00F0FF]">http://localhost:3000</code>. No firewall
-              ports 80/443 or SSL certificates needed.
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Default Theme for New Users
+              </label>
+              <select
+                value={defaultTheme}
+                onChange={(e) => setDefaultTheme(e.target.value as ThemeId)}
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm tc-input"
+              >
+                {TIGERCLOUD_THEMES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} — {t.subtitle}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="rounded-xl p-4 tc-surface flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold">Public User Registration</div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--tc-text-muted)' }}>
+                  Allow new users to sign up at <code className="font-mono">/register</code>.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={registrationEnabled}
+                onClick={() => setRegistrationEnabled((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  registrationEnabled ? 'bg-emerald-500' : 'bg-slate-600'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    registrationEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            className="rounded-xl p-4 border flex items-center gap-3"
+            style={{ backgroundColor: 'var(--tc-gold-soft)', borderColor: 'rgba(245, 158, 11, 0.3)' }}
+          >
+            <ShieldCheck className="w-5 h-5 shrink-0" style={{ color: 'var(--tc-gold)' }} />
+            <div className="text-xs leading-relaxed">
+              <strong style={{ color: 'var(--tc-gold)' }}>Auto-Owner on 1st User Active:</strong> Whenever the database has 0 users, the very first registered account is always promoted to{' '}
+              <strong>OWNER</strong> automatically regardless of the public registration toggle.
+            </div>
+          </div>
+
+          <div className="flex justify-end">
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#00F0FF] text-[#050A14] text-xs font-semibold hover:bg-[#38F5FF] disabled:opacity-50 cursor-pointer"
+              className="tc-btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs whitespace-nowrap disabled:opacity-50"
             >
               <Save className="w-4 h-4" />
-              {saving ? 'Saving...' : 'Save & Launch Tunnel'}
+              {saving ? 'Saving...' : 'Save General Settings'}
             </button>
-
-            {settings?.has_cloudflared_token && (
-              <>
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  onClick={() => handleTunnelAction('restart')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[#0B0F19] border border-slate-700 text-xs text-slate-200 hover:border-[#00F0FF] hover:text-[#00F0FF] cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Restart Tunnel
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction || !isActive}
-                  onClick={() => handleTunnelAction('stop')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 cursor-pointer"
-                >
-                  <Square className="w-3.5 h-3.5" />
-                  Stop
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  onClick={handleClearToken}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/35 text-xs text-red-300 hover:bg-red-500/20 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Remove Token
-                </button>
-              </>
-            )}
           </div>
         </form>
+      )}
 
-        {/* Runtime Status & Error/Log Box */}
-        {cf && (cf.errorMessage || cf.logs.length > 0) && (
-          <div className="space-y-2 pt-2 border-t border-slate-800/80">
-            {cf.errorMessage && (
-              <div className="px-3.5 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200">
-                {cf.errorMessage}
-              </div>
-            )}
-            {cf.logs.length > 0 && (
-              <div className="rounded-lg bg-[#060911] border border-slate-800 p-3 max-h-44 overflow-y-auto font-mono text-[11px] text-slate-300 space-y-1">
-                {cf.logs.slice(-20).map((line, i) => (
-                  <div key={i} className="break-all">
-                    {line}
-                  </div>
-                ))}
-              </div>
-            )}
+      {/* TAB 2: MAIL / SMTP */}
+      {activeTab === 'mail' && (
+        <form onSubmit={handleSaveMail} className="tc-card rounded-xl p-6 space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                SMTP Host
+              </label>
+              <input
+                type="text"
+                value={smtpHost}
+                onChange={(e) => setSmtpHost(e.target.value)}
+                placeholder="smtp.gmail.com or smtp.resend.com"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                SMTP Port
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={smtpPort}
+                onChange={(e) => setSmtpPort(Number(e.target.value))}
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                SMTP Username
+              </label>
+              <input
+                type="text"
+                value={smtpUsername}
+                onChange={(e) => setSmtpUsername(e.target.value)}
+                placeholder="apikey or user@domain.com"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                SMTP Password {settings?.has_smtp_password ? '(Stored — leave blank to keep)' : ''}
+              </label>
+              <input
+                type="password"
+                value={smtpPassword}
+                onChange={(e) => setSmtpPassword(e.target.value)}
+                placeholder={settings?.has_smtp_password ? '••••••••••••' : 'Enter SMTP password'}
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm tc-input"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Encryption
+              </label>
+              <select
+                value={smtpEncryption}
+                onChange={(e) => setSmtpEncryption(e.target.value as 'tls' | 'ssl' | 'none')}
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm tc-input"
+              >
+                <option value="tls">STARTTLS (Port 587 — Recommended)</option>
+                <option value="ssl">SSL / TLS (Port 465)</option>
+                <option value="none">None (Plain SMTP)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Mail From Address
+              </label>
+              <input
+                type="email"
+                value={smtpFromAddress}
+                onChange={(e) => setSmtpFromAddress(e.target.value)}
+                placeholder="noreply@tigercloud.io"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                Mail From Name
+              </label>
+              <input
+                type="text"
+                value={smtpFromName}
+                onChange={(e) => setSmtpFromName(e.target.value)}
+                placeholder="TigerCloud Panel"
+                className="w-full px-3.5 py-2.5 rounded-lg text-sm tc-input"
+              />
+            </div>
           </div>
-        )}
-      </div>
+
+          {mailTestResult && (
+            <div
+              className={`rounded-lg p-3.5 text-xs border ${
+                mailTestResult.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+              }`}
+            >
+              {mailTestResult.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <button
+              type="button"
+              onClick={handleTestMail}
+              disabled={testingMail || !smtpHost.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold tc-surface whitespace-nowrap disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" style={{ color: 'var(--tc-accent)' }} />
+              {testingMail ? 'Testing SMTP Connection...' : 'Send Test Email'}
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="tc-btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs whitespace-nowrap disabled:opacity-50"
+            >
+              <Save className="w-4 h-4" />
+              {saving ? 'Saving...' : 'Save Mail Settings'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 3: ADVANCED / TUNNELS */}
+      {activeTab === 'advanced' && (
+        <div className="space-y-5">
+          <form onSubmit={handleSaveAdvanced} className="tc-card rounded-xl p-6 space-y-5">
+            <div className="flex items-center justify-between border-b pb-3" style={{ borderColor: 'var(--tc-border)' }}>
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4" style={{ color: 'var(--tc-accent)' }} />
+                <h2 className="font-display text-base font-bold">Global Cloudflared Tunnel & Daemon Defaults</h2>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold border ${
+                  settings?.cloudflared.active
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'tc-surface'
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Cloudflared: {settings?.cloudflared.status ?? 'inactive'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                  Panel Custom Domain
+                </label>
+                <div className="relative">
+                  <Globe className="w-4 h-4 absolute left-3 top-3 opacity-50" />
+                  <input
+                    type="text"
+                    value={panelDomain}
+                    onChange={(e) => setPanelDomain(e.target.value)}
+                    placeholder="panel.tigercloud.in"
+                    className="w-full pl-9 pr-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                  Default Node Daemon Port
+                </label>
+                <input
+                  type="number"
+                  min={1020}
+                  max={65535}
+                  value={defaultDaemonPort}
+                  onChange={(e) => setDefaultDaemonPort(Number(e.target.value))}
+                  className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--tc-text-secondary)' }}>
+                  Global Cloudflared Tunnel Token{' '}
+                  {settings?.has_cloudflared_token && (
+                    <span className="font-mono text-emerald-400 ml-1">
+                      (Active: {settings.cloudflared_token_preview})
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={cfTokenInput}
+                  onChange={(e) => setCfTokenInput(e.target.value)}
+                  placeholder="Paste Cloudflare Zero Trust Tunnel token (maps your panel domain to localhost:3000)"
+                  className="w-full px-3.5 py-2.5 rounded-lg text-sm font-mono tc-input"
+                />
+              </div>
+
+              <div className="md:col-span-2 rounded-xl p-4 tc-surface flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-semibold">Enable Playit.gg & Pinggy.io Server Tunnels</div>
+                  <div className="text-xs mt-0.5" style={{ color: 'var(--tc-text-muted)' }}>
+                    Allow server owners to start zero-port-forward public tunnels directly from the Server Tunnels tab.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tunnelsEnabled}
+                  onClick={() => setTunnelsEnabled((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                    tunnelsEnabled ? 'bg-emerald-500' : 'bg-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      tunnelsEnabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {settings?.has_cloudflared_token && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleRestartCf}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold tc-surface whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Restart Tunnel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleStopCf}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold tc-surface whitespace-nowrap"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                      Stop
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleClearCfToken}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/30 whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Clear Token
+                    </button>
+                  </>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={saving}
+                className="tc-btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs whitespace-nowrap disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {saving ? 'Saving...' : 'Save Advanced Settings'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

@@ -9,26 +9,34 @@ import {
   buildStartupCommand,
   canDeleteUser,
   canModifyUserRole,
+  checkApplicationApiPermission,
   computeJoinAddress,
   computeNodeEndpointUrl,
   DEFAULT_DAEMON_PORT,
   determineInitialRole,
+  findNextAvailableDaemonPort,
+  generateApplicationApiKey,
   generateClientApiKey,
   hashApiKey,
   hasServerPermission,
   maskSecretToken,
+  normalizeApplicationApiPermissions,
   parsePortRange,
   resolveSafeServerPath,
   safeTokenEqual,
+  sanitizeNodeSlug,
   sanitizePluginFilename,
   validateCloudflaredToken,
   validateDaemonPort,
   validateEmail,
   validateFqdn,
+  validateLogoUrl,
   validateMinecraftVersion,
   validatePinggyToken,
   validatePort,
+  validateSafeMountPath,
   validateSubdomain,
+  validateTheme,
   validateUsername,
 } from './security';
 
@@ -265,4 +273,50 @@ test('VPS hardware specs detection parses df -m / output, reads real host RAM/Di
   }
 });
 
+test('multi-node daemon port auto-increment and node slug sanitization prevent conflicts and path traversal', () => {
+  assert.equal(validateDaemonPort(1020), true);
+  assert.equal(validateDaemonPort(1021), true);
+  assert.equal(validateDaemonPort(1022), true);
+  assert.equal(validateDaemonPort(1019), false);
 
+  assert.equal(findNextAvailableDaemonPort([]), 1020);
+  assert.equal(findNextAvailableDaemonPort([1020]), 1021);
+  assert.equal(findNextAvailableDaemonPort([1020, 1021]), 1022);
+  assert.equal(findNextAvailableDaemonPort([1020, 1022]), 1021);
+
+  assert.equal(sanitizeNodeSlug('node-1'), 'node-1');
+  assert.equal(sanitizeNodeSlug('Node_2!! '), 'node_2');
+  assert.equal(sanitizeNodeSlug('../../etc/passwd'), 'etc-passwd');
+  assert.equal(sanitizeNodeSlug(''), 'node-1');
+});
+
+test('5-theme validator, Application API key permissions, mount path safety, and logo URL validation', () => {
+  assert.equal(validateTheme('cyber'), 'cyber');
+  assert.equal(validateTheme('pterodactyl'), 'pterodactyl');
+  assert.equal(validateTheme('emerald'), 'emerald');
+  assert.equal(validateTheme('royal'), 'royal');
+  assert.equal(validateTheme('light'), 'light');
+  assert.equal(validateTheme('neon-invalid'), null);
+
+  const appKey = generateApplicationApiKey();
+  assert.ok(appKey.fullKey.startsWith('ptla_'));
+  assert.ok(appKey.identifier.startsWith('ptla_'));
+  assert.equal(hashApiKey(appKey.fullKey), appKey.keyHash);
+
+  const perms = normalizeApplicationApiPermissions({ nodes: 'read', servers: 'read_write', users: 'none' });
+  assert.equal(checkApplicationApiPermission(perms, '/nodes', 'GET').allowed, true);
+  assert.equal(checkApplicationApiPermission(perms, '/nodes', 'POST').allowed, false);
+  assert.equal(checkApplicationApiPermission(perms, '/servers/1', 'DELETE').allowed, true);
+  assert.equal(checkApplicationApiPermission(perms, '/users', 'GET').allowed, false);
+  assert.equal(checkApplicationApiPermission(perms, '/api-keys', 'POST').allowed, false);
+
+  assert.equal(validateSafeMountPath('/mnt/shared-worlds').valid, true);
+  assert.equal(validateSafeMountPath('/home/container/shared').valid, true);
+  assert.equal(validateSafeMountPath('relative/path').valid, false);
+  assert.equal(validateSafeMountPath('/mnt/../etc/shadow').valid, false);
+  assert.equal(validateSafeMountPath('/etc/passwd').valid, false);
+
+  assert.equal(validateLogoUrl(''), true);
+  assert.equal(validateLogoUrl('https://cdn.tigercloud.in/logo.png'), true);
+  assert.equal(validateLogoUrl('javascript:alert(1)'), false);
+});

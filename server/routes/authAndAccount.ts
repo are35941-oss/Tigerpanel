@@ -2,13 +2,14 @@ import bcrypt from 'bcryptjs';
 import { Router } from 'express';
 import QRCode from 'qrcode';
 import speakeasy from 'speakeasy';
-import { db, DbServer, DbUser, registerUserTransaction, toPublicUser } from '../db';
+import { db, DbServer, DbUser, getPanelSetting, registerUserTransaction, toPublicUser } from '../db';
 import type { AuthedRequest } from '../middleware';
 import type { ServerRuntimeManager } from '../runtime';
 import {
   generateClientApiKey,
   validateEmail,
   validatePassword,
+  validateTheme,
   validateUsername,
 } from '../security';
 
@@ -27,14 +28,31 @@ export function createAuthAndAccountRouter(
 
   router.get('/auth/status', (_req, res) => {
     const row = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number };
+    const regSetting = getPanelSetting('registration_enabled');
+    const registrationEnabled = row.count === 0 ? true : regSetting !== 'false';
+    const panelName = getPanelSetting('panel_name') || 'TigerCloud Panel';
+    const panelLogoUrl = getPanelSetting('panel_logo_url') || '';
+    const defaultTheme = validateTheme(getPanelSetting('default_theme')) ?? 'cyber';
     res.json({
       hasUsers: row.count > 0,
       requiresFirstOwner: row.count === 0,
+      registrationEnabled,
+      panelName,
+      panelLogoUrl,
+      defaultTheme,
     });
   });
 
   router.post('/auth/register', async (req, res) => {
     try {
+      const { count } = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number };
+      const regSetting = getPanelSetting('registration_enabled');
+      if (count > 0 && regSetting === 'false') {
+        return res.status(403).json({
+          error: 'Public registration is currently disabled by the panel administrator.',
+        });
+      }
+
       const username = String(req.body?.username ?? '').trim();
       const email = String(req.body?.email ?? '').trim().toLowerCase();
       const password = String(req.body?.password ?? '');
@@ -55,6 +73,11 @@ export function createAuthAndAccountRouter(
 
       const passwordHash = await bcrypt.hash(password, 12);
       const user = registerUserTransaction(username, email, passwordHash);
+      const defaultTheme = validateTheme(getPanelSetting('default_theme')) ?? 'cyber';
+      if (defaultTheme !== 'cyber') {
+        db.prepare('UPDATE users SET theme = ? WHERE id = ?').run(defaultTheme, user.id);
+        user.theme = defaultTheme;
+      }
 
       const ownedServers = db.prepare('SELECT * FROM servers WHERE owner_id = ?').all(user.id) as DbServer[];
       for (const s of ownedServers) {
@@ -126,8 +149,18 @@ export function createAuthAndAccountRouter(
   });
 
   // =========================================================================
-  // ACCOUNT SETTINGS, 2FA (TOTP), & CLIENT API KEYS
+  // ACCOUNT SETTINGS, THEME, 2FA (TOTP), & CLIENT API KEYS
   // =========================================================================
+
+  router.patch('/account/theme', auth.requireAuth, (req: AuthedRequest, res) => {
+    const theme = validateTheme(req.body?.theme);
+    if (!theme) {
+      return res.status(400).json({ error: 'Invalid theme selected.' });
+    }
+    db.prepare('UPDATE users SET theme = ? WHERE id = ?').run(theme, req.user!.id);
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
+    return res.json({ user: toPublicUser(updated), theme });
+  });
 
   router.patch('/account/email', auth.requireAuth, async (req: AuthedRequest, res) => {
     const email = String(req.body?.email ?? '').trim().toLowerCase();

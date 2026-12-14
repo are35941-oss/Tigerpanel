@@ -2,9 +2,13 @@ import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import fs from 'node:fs';
+import net from 'node:net';
+import tls from 'node:tls';
 import {
   db,
+  DbDatabaseHost,
   DbEgg,
+  DbMount,
   DbNode,
   DbNodeAllocation,
   DbServer,
@@ -30,15 +34,23 @@ import {
   computeJoinAddress,
   computeNodeEndpointUrl,
   DEFAULT_DAEMON_PORT,
+  findNextAvailableDaemonPort,
+  generateApplicationApiKey,
   maskSecretToken,
+  normalizeApplicationApiPermissions,
   parsePortRange,
   UserRole,
   validateCloudflaredToken,
   validateDaemonPort,
+  validateEmail,
   validateFqdn,
+  validateLogoUrl,
   validatePassword,
   validatePort,
+  validateSafeMountPath,
   validateSubdomain,
+  validateTheme,
+  validateUsername,
 } from '../security';
 import type { TunnelManager } from '../tunnels';
 
@@ -81,6 +93,10 @@ export function createAdminRouter(
     const totalDiskMb = nodes.reduce((sum, n) => sum + n.disk_mb, 0);
     const onlineNodes = nodes.filter((n) => runtime.isNodeConnected(n.id)).length;
 
+    const mountsCount = (db.prepare('SELECT COUNT(*) as c FROM mounts').get() as { c: number }).c;
+    const databaseHostsCount = (db.prepare('SELECT COUNT(*) as c FROM database_hosts').get() as { c: number }).c;
+    const apiKeysCount = (db.prepare('SELECT COUNT(*) as c FROM application_api_keys').get() as { c: number }).c;
+
     res.json({
       usersCount,
       locationsCount,
@@ -88,6 +104,9 @@ export function createAdminRouter(
       onlineNodes,
       nestsCount,
       eggsCount,
+      mountsCount,
+      databaseHostsCount,
+      apiKeysCount,
       serversCount: servers.length,
       onlineServers,
       suspendedServers,
@@ -96,7 +115,8 @@ export function createAdminRouter(
       totalDiskMb,
       allocatedDiskMb,
       engine: runtime.getEngineInfo(),
-      panelVersion: 'TigerCloud Panel v2.1.0',
+      panelVersion: 'TigerCloud Panel v1.0.0',
+      upToDate: true,
       nodeRuntime: process.version,
       uptimeSec: Math.floor(process.uptime()),
     });
@@ -109,9 +129,12 @@ export function createAdminRouter(
   router.get('/locations', (_req, res) => {
     const locations = db
       .prepare(
-        `SELECT l.*, COUNT(n.id) AS node_count
+        `SELECT l.*,
+                COUNT(DISTINCT n.id) AS node_count,
+                COUNT(DISTINCT s.id) AS server_count
          FROM locations l
          LEFT JOIN nodes n ON n.location_id = l.id
+         LEFT JOIN servers s ON s.node_id = n.id
          GROUP BY l.id
          ORDER BY l.id ASC`
       )
@@ -176,12 +199,13 @@ export function createAdminRouter(
     const daemonPort = Number(node.daemon_port) || DEFAULT_DAEMON_PORT;
     return {
       ...rest,
+      node_slug: `node-${node.id}`,
       subdomain,
       daemon_port: daemonPort,
       endpoint_url: computeNodeEndpointUrl(node.scheme, subdomain, node.fqdn, daemonPort),
       has_cloudflared_token: rawCf.length > 0,
       cloudflared_token_preview: maskSecretToken(rawCf),
-      localDaemonActive: runtime.getLocalDaemonNodeId() === node.id,
+      localDaemonActive: runtime.isLocalDaemonActive(node.id),
       daemonStatus: runtime.getNodeDaemonStatus(node.id),
     };
   };
@@ -203,7 +227,9 @@ export function createAdminRouter(
       )
       .all() as Array<DbNode & Record<string, unknown>>;
 
-    res.json({ nodes: rows.map(serializeAdminNode) });
+    const usedPorts = rows.map((r) => Number(r.daemon_port) || DEFAULT_DAEMON_PORT);
+    const nextDaemonPort = findNextAvailableDaemonPort(usedPorts, DEFAULT_DAEMON_PORT);
+    res.json({ nodes: rows.map(serializeAdminNode), next_daemon_port: nextDaemonPort });
   });
 
   router.post('/nodes', (req, res) => {
@@ -227,7 +253,15 @@ export function createAdminRouter(
       const memoryOver = Math.max(-1, Math.min(200, Number(req.body?.memory_overallocate ?? 0) || 0));
       const diskMb = Number(req.body?.disk_mb);
       const diskOver = Math.max(-1, Math.min(200, Number(req.body?.disk_overallocate ?? 0) || 0));
-      const daemonPort = Number(req.body?.daemon_port ?? DEFAULT_DAEMON_PORT);
+
+      const existingPortRows = db.prepare('SELECT daemon_port FROM nodes').all() as Array<{ daemon_port: number }>;
+      const usedPorts = existingPortRows.map((r) => Number(r.daemon_port) || DEFAULT_DAEMON_PORT);
+      const rawDaemonPort = req.body?.daemon_port;
+      const daemonPort =
+        rawDaemonPort !== undefined && rawDaemonPort !== null && String(rawDaemonPort).trim() !== ''
+          ? Number(rawDaemonPort)
+          : findNextAvailableDaemonPort(usedPorts, DEFAULT_DAEMON_PORT);
+
       const sftpPort = Number(req.body?.sftp_port ?? 2022);
       const description = String(req.body?.description ?? '').trim().slice(0, 240);
 
@@ -242,7 +276,7 @@ export function createAdminRouter(
       if (!Number.isFinite(memoryMb) || memoryMb < 512) return res.status(400).json({ error: 'Total RAM must be at least 512 MB.' });
       if (!Number.isFinite(diskMb) || diskMb < 1024) return res.status(400).json({ error: 'Total Disk must be at least 1024 MB.' });
       if (!validateDaemonPort(daemonPort) || !validatePort(sftpPort)) {
-        return res.status(400).json({ error: 'Daemon port must be 1020 (default) or 1024–65535, and SFTP port must be 1024–65535.' });
+        return res.status(400).json({ error: 'Daemon port must be 1020–65535, and SFTP port must be 1024–65535.' });
       }
 
       const token = generateDaemonToken();
@@ -438,7 +472,9 @@ export function createAdminRouter(
 
   router.post('/nodes/:id/local-daemon/stop', async (req, res) => {
     const id = Number(req.params.id);
-    if (runtime.getLocalDaemonNodeId() === id || !Number.isInteger(id)) {
+    if (Number.isInteger(id) && id > 0) {
+      await runtime.stopLocalDaemon(id);
+    } else {
       await runtime.stopLocalDaemon();
     }
     const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as (DbNode & Record<string, unknown>) | undefined;
@@ -448,14 +484,43 @@ export function createAdminRouter(
     });
   });
 
+  router.get('/nodes/:id/servers', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid node ID.' });
+    const rows = db
+      .prepare(
+        `SELECT s.*, u.username AS owner_username, n.name AS node_name, n.fqdn AS node_fqdn,
+                n.subdomain AS node_subdomain, e.name AS egg_name
+         FROM servers s
+         JOIN users u ON u.id = s.owner_id
+         JOIN nodes n ON n.id = s.node_id
+         LEFT JOIN eggs e ON e.id = s.egg_id
+         WHERE s.node_id = ?
+         ORDER BY s.id DESC`
+      )
+      .all(id) as ServerWithMeta[];
+
+    const servers = rows.map((srv) => {
+      const live = runtime.getLiveSnapshot(srv);
+      return {
+        ...srv,
+        join_address: computeJoinAddress(srv.node_subdomain, srv.ip_address, srv.port),
+        suspended: Boolean(srv.suspended),
+        status: live.status,
+        liveStats: live.stats,
+      };
+    });
+    return res.json({ servers });
+  });
+
   router.delete('/nodes/:id', async (req, res) => {
     const id = Number(req.params.id);
     const assigned = db.prepare('SELECT COUNT(*) as c FROM servers WHERE node_id = ?').get(id) as { c: number };
     if (assigned.c > 0) {
       return res.status(409).json({ error: `Cannot delete node while ${assigned.c} server(s) are hosted on it.` });
     }
-    if (runtime.getLocalDaemonNodeId() === id) {
-      await runtime.stopLocalDaemon();
+    if (runtime.isLocalDaemonActive(id)) {
+      await runtime.stopLocalDaemon(id);
     }
     db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
     return res.json({ deletedId: id });
@@ -475,6 +540,8 @@ export function createAdminRouter(
         .filter((e) => e.nest_id === n.id)
         .map((e) => ({
           ...e,
+          stop_command: e.stop_command || 'stop',
+          log_config: JSON.parse(e.log_config_json || '{}'),
           docker_images: JSON.parse(e.docker_images_json || '[]'),
           variables: JSON.parse(e.variables_json || '[]'),
           config_files: JSON.parse(e.config_files_json || '{}'),
@@ -514,6 +581,7 @@ export function createAdminRouter(
     const description = String(req.body?.description ?? '').trim().slice(0, 300);
     const dockerImage = String(req.body?.docker_image ?? '').trim();
     const startupCommand = String(req.body?.startup_command ?? '').trim();
+    const stopCommand = String(req.body?.stop_command ?? 'stop').trim() || 'stop';
     const variables = Array.isArray(req.body?.variables) ? req.body.variables : [];
 
     if (!Number.isInteger(nestId) || name.length < 2 || !dockerImage || !startupCommand) {
@@ -525,8 +593,8 @@ export function createAdminRouter(
       .prepare(
         `INSERT INTO eggs (
           nest_id, uuid, slug, name, description, docker_image, docker_images_json,
-          startup_command, variables_json, default_port, default_memory_mb, default_cpu_percent, default_disk_mb
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          startup_command, stop_command, variables_json, default_port, default_memory_mb, default_cpu_percent, default_disk_mb
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nestId,
@@ -537,6 +605,7 @@ export function createAdminRouter(
         dockerImage,
         JSON.stringify([dockerImage]),
         startupCommand,
+        stopCommand,
         JSON.stringify(variables),
         Number(req.body?.default_port ?? 25565),
         Number(req.body?.default_memory_mb ?? 2048),
@@ -554,8 +623,16 @@ export function createAdminRouter(
 
     const name = String(req.body?.name ?? existing.name).trim();
     const description = String(req.body?.description ?? existing.description).trim();
-    const dockerImage = String(req.body?.docker_image ?? existing.docker_image).trim();
+    const dockerImagesArr: string[] = Array.isArray(req.body?.docker_images)
+      ? req.body.docker_images.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+      : JSON.parse(existing.docker_images_json || '[]');
+    const dockerImage = String(req.body?.docker_image ?? dockerImagesArr[0] ?? existing.docker_image).trim();
+    const finalImages = dockerImagesArr.length ? dockerImagesArr : [dockerImage];
+    if (!finalImages.includes(dockerImage)) finalImages.unshift(dockerImage);
+
     const startupCommand = String(req.body?.startup_command ?? existing.startup_command).trim();
+    const stopCommand = String(req.body?.stop_command ?? existing.stop_command ?? 'stop').trim() || 'stop';
+
     const variablesJson = Array.isArray(req.body?.variables)
       ? JSON.stringify(req.body.variables)
       : existing.variables_json;
@@ -563,13 +640,47 @@ export function createAdminRouter(
       req.body?.config_files && typeof req.body.config_files === 'object'
         ? JSON.stringify(req.body.config_files)
         : existing.config_files_json;
+    const logConfigJson =
+      req.body?.log_config && typeof req.body.log_config === 'object'
+        ? JSON.stringify(req.body.log_config)
+        : typeof req.body?.log_config === 'string'
+          ? req.body.log_config
+          : existing.log_config_json || '{}';
+
+    if (name.length < 2 || !dockerImage || !startupCommand) {
+      return res.status(400).json({ error: 'Egg name, Docker image, and startup command are required.' });
+    }
 
     db.prepare(
-      `UPDATE eggs SET name = ?, description = ?, docker_image = ?, startup_command = ?, variables_json = ?, config_files_json = ?
+      `UPDATE eggs
+       SET name = ?, description = ?, docker_image = ?, docker_images_json = ?,
+           startup_command = ?, stop_command = ?, variables_json = ?,
+           config_files_json = ?, log_config_json = ?
        WHERE id = ?`
-    ).run(name, description, dockerImage, startupCommand, variablesJson, configFilesJson, id);
+    ).run(
+      name,
+      description,
+      dockerImage,
+      JSON.stringify(finalImages),
+      startupCommand,
+      stopCommand,
+      variablesJson,
+      configFilesJson,
+      logConfigJson,
+      id
+    );
 
-    return res.json({ egg: db.prepare('SELECT * FROM eggs WHERE id = ?').get(id) });
+    const updated = db.prepare('SELECT * FROM eggs WHERE id = ?').get(id) as DbEgg;
+    return res.json({
+      egg: {
+        ...updated,
+        stop_command: updated.stop_command || 'stop',
+        log_config: JSON.parse(updated.log_config_json || '{}'),
+        docker_images: JSON.parse(updated.docker_images_json || '[]'),
+        variables: JSON.parse(updated.variables_json || '[]'),
+        config_files: JSON.parse(updated.config_files_json || '{}'),
+      },
+    });
   });
 
   router.get('/eggs/:id/export', (req, res) => {
@@ -595,8 +706,8 @@ export function createAdminRouter(
       config: {
         files: egg.config_files_json,
         startup: '{}',
-        logs: '{}',
-        stop: 'stop',
+        logs: egg.log_config_json || '{}',
+        stop: egg.stop_command || 'stop',
       },
       variables: JSON.parse(egg.variables_json || '[]'),
     };
@@ -631,18 +742,26 @@ export function createAdminRouter(
     }
     const primaryImage = images[0] || 'eclipse-temurin:21-jre';
     const variables = Array.isArray(parsed.variables) ? parsed.variables : [];
-    const configFiles =
-      parsed.config && typeof parsed.config === 'object' && (parsed.config as Record<string, unknown>).files
-        ? String((parsed.config as Record<string, unknown>).files)
-        : '{}';
+    const cfgObj = parsed.config && typeof parsed.config === 'object' ? (parsed.config as Record<string, unknown>) : {};
+    const configFiles = cfgObj.files
+      ? typeof cfgObj.files === 'string'
+        ? cfgObj.files
+        : JSON.stringify(cfgObj.files)
+      : '{}';
+    const logConfig = cfgObj.logs
+      ? typeof cfgObj.logs === 'string'
+        ? cfgObj.logs
+        : JSON.stringify(cfgObj.logs)
+      : '{}';
+    const stopCommand = typeof cfgObj.stop === 'string' && cfgObj.stop.trim() ? cfgObj.stop.trim() : 'stop';
 
     const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${crypto.randomBytes(2).toString('hex')}`;
     const info = db
       .prepare(
         `INSERT INTO eggs (
           nest_id, uuid, slug, name, description, author, docker_image, docker_images_json,
-          startup_command, config_files_json, variables_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          startup_command, stop_command, config_files_json, log_config_json, variables_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nestId,
@@ -654,7 +773,9 @@ export function createAdminRouter(
         primaryImage,
         JSON.stringify(images.length ? images : [primaryImage]),
         startup,
+        stopCommand,
         configFiles,
+        logConfig,
         JSON.stringify(variables)
       );
 
@@ -914,8 +1035,192 @@ export function createAdminRouter(
     return res.json({ deletedId: srv.id });
   });
 
+  // Server Admin Manage Tabs: Details, Build Config, Startup, Reinstall, Mounts, Databases
+  router.patch('/servers/:id/details', (req, res) => {
+    const id = Number(req.params.id);
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as DbServer | undefined;
+    if (!srv) return res.status(404).json({ error: 'Server not found.' });
+
+    const name = String(req.body?.name ?? srv.name).trim();
+    const description = String(req.body?.description ?? srv.description).trim().slice(0, 280);
+    const ownerId = req.body?.owner_id !== undefined ? Number(req.body.owner_id) : srv.owner_id;
+
+    if (name.length < 2 || name.length > 64) return res.status(400).json({ error: 'Server name must be 2–64 chars.' });
+    const owner = db.prepare('SELECT id FROM users WHERE id = ?').get(ownerId);
+    if (!owner) return res.status(404).json({ error: 'Selected owner user not found.' });
+
+    db.prepare('UPDATE servers SET name = ?, description = ?, owner_id = ? WHERE id = ?').run(name, description, ownerId, id);
+    const updated = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+    return res.json({ server: updated });
+  });
+
+  router.patch('/servers/:id/build', (req, res) => {
+    const id = Number(req.params.id);
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as DbServer | undefined;
+    if (!srv) return res.status(404).json({ error: 'Server not found.' });
+
+    const cpuPercent = req.body?.cpu_percent !== undefined ? Number(req.body.cpu_percent) : srv.cpu_percent;
+    const memoryMb = req.body?.memory_mb !== undefined ? Number(req.body.memory_mb) : srv.memory_mb;
+    const swapMb = req.body?.swap_mb !== undefined ? Number(req.body.swap_mb) : (srv.swap_mb ?? 0);
+    const diskMb = req.body?.disk_mb !== undefined ? Number(req.body.disk_mb) : srv.disk_mb;
+    const ioWeight = req.body?.io_weight !== undefined ? Number(req.body.io_weight) : (srv.io_weight ?? 500);
+    const allocationLimit = req.body?.allocation_limit !== undefined ? Number(req.body.allocation_limit) : (srv.allocation_limit ?? 2);
+    const databaseLimit = req.body?.database_limit !== undefined ? Number(req.body.database_limit) : srv.database_limit;
+    const backupLimit = req.body?.backup_limit !== undefined ? Number(req.body.backup_limit) : srv.backup_limit;
+
+    if (!Number.isFinite(cpuPercent) || cpuPercent < 0 || !Number.isFinite(memoryMb) || memoryMb < 128 || !Number.isFinite(diskMb) || diskMb < 256) {
+      return res.status(400).json({ error: 'Invalid CPU, RAM, or Disk build limits.' });
+    }
+    if (!Number.isFinite(ioWeight) || ioWeight < 10 || ioWeight > 1000) {
+      return res.status(400).json({ error: 'Block IO Weight must be between 10 and 1000.' });
+    }
+
+    db.prepare(
+      `UPDATE servers
+       SET cpu_percent = ?, memory_mb = ?, swap_mb = ?, disk_mb = ?, io_weight = ?,
+           allocation_limit = ?, database_limit = ?, backup_limit = ?
+       WHERE id = ?`
+    ).run(
+      Math.round(cpuPercent),
+      Math.round(memoryMb),
+      Math.max(-1, Math.round(swapMb)),
+      Math.round(diskMb),
+      Math.round(ioWeight),
+      Math.max(1, Math.round(allocationLimit)),
+      Math.max(0, Math.round(databaseLimit)),
+      Math.max(0, Math.round(backupLimit)),
+      id
+    );
+
+    const updated = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+    return res.json({ server: updated });
+  });
+
+  router.patch('/servers/:id/startup', (req, res) => {
+    const id = Number(req.params.id);
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as DbServer | undefined;
+    if (!srv) return res.status(404).json({ error: 'Server not found.' });
+
+    const dockerImage = String(req.body?.docker_image ?? srv.docker_image).trim();
+    const startupCommand = String(req.body?.startup_command ?? srv.startup_command).trim();
+    const serverJar = String(req.body?.server_jar ?? srv.server_jar).trim();
+    const startupFlags = String(req.body?.startup_flags ?? srv.startup_flags).trim();
+    const envVars =
+      req.body?.env_vars && typeof req.body.env_vars === 'object'
+        ? JSON.stringify(req.body.env_vars)
+        : srv.env_vars_json;
+
+    if (!dockerImage || !startupCommand) {
+      return res.status(400).json({ error: 'Docker image and startup command are required.' });
+    }
+
+    db.prepare(
+      `UPDATE servers
+       SET docker_image = ?, startup_command = ?, server_jar = ?, startup_flags = ?, env_vars_json = ?
+       WHERE id = ?`
+    ).run(dockerImage, startupCommand, serverJar, startupFlags, envVars, id);
+
+    const updated = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+    return res.json({ server: updated });
+  });
+
+  router.post('/servers/:id/reinstall', (req, res) => {
+    const id = Number(req.params.id);
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as DbServer | undefined;
+    if (!srv) return res.status(404).json({ error: 'Server not found.' });
+
+    runtime.triggerPowerAction(id, 'stop');
+    provisionDefaultServerFiles(srv.uuid, srv.egg_id ?? srv.egg, srv.port);
+    runtime.appendLog(id, 'system', '[TigerCloud Admin] Server files re-provisioned from Egg template.');
+    return res.json({ message: `Server "${srv.name}" reinstalled from its Egg template.` });
+  });
+
+  router.get('/servers/:id/databases', (req, res) => {
+    const id = Number(req.params.id);
+    const databases = db.prepare('SELECT * FROM server_databases WHERE server_id = ? ORDER BY id DESC').all(id);
+    return res.json({ databases });
+  });
+
+  router.post('/servers/:id/databases', (req, res) => {
+    const id = Number(req.params.id);
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as DbServer | undefined;
+    if (!srv) return res.status(404).json({ error: 'Server not found.' });
+
+    const rawName = String(req.body?.name ?? '').trim().replace(/[^a-zA-Z0-9_]/g, '');
+    const remote = String(req.body?.remote ?? '%').trim() || '%';
+    const hostId = req.body?.database_host_id ? Number(req.body.database_host_id) : null;
+    if (rawName.length < 2 || rawName.length > 32) {
+      return res.status(400).json({ error: 'Database name must be 2–32 alphanumeric/underscore characters.' });
+    }
+
+    const dbHost = hostId
+      ? (db.prepare('SELECT * FROM database_hosts WHERE id = ?').get(hostId) as DbDatabaseHost | undefined)
+      : (db.prepare('SELECT * FROM database_hosts WHERE node_id = ? OR node_id IS NULL ORDER BY id ASC LIMIT 1').get(srv.node_id) as DbDatabaseHost | undefined);
+
+    const dbName = `s${srv.id}_${rawName.toLowerCase()}`;
+    const username = `u${srv.id}_${crypto.randomBytes(4).toString('hex')}`;
+    const password = crypto.randomBytes(16).toString('base64url');
+    const host = dbHost?.host ?? srv.ip_address ?? '127.0.0.1';
+    const port = dbHost?.port ?? 3306;
+
+    try {
+      const info = db
+        .prepare(
+          `INSERT INTO server_databases (server_id, name, username, password, host, port, remote, database_host_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(srv.id, dbName, username, password, host, port, remote, dbHost?.id ?? null);
+      return res.status(201).json({ database: db.prepare('SELECT * FROM server_databases WHERE id = ?').get(Number(info.lastInsertRowid)) });
+    } catch {
+      return res.status(409).json({ error: 'A database with that name already exists.' });
+    }
+  });
+
+  router.delete('/servers/:id/databases/:dbId', (req, res) => {
+    const id = Number(req.params.id);
+    const dbId = Number(req.params.dbId);
+    db.prepare('DELETE FROM server_databases WHERE id = ? AND server_id = ?').run(dbId, id);
+    return res.json({ deletedId: dbId });
+  });
+
+  router.get('/servers/:id/mounts', (req, res) => {
+    const id = Number(req.params.id);
+    const attached = db
+      .prepare(
+        `SELECT m.* FROM mounts m
+         JOIN server_mounts sm ON sm.mount_id = m.id
+         WHERE sm.server_id = ?
+         ORDER BY m.name ASC`
+      )
+      .all(id) as DbMount[];
+    return res.json({
+      mounts: attached.map((m) => ({
+        ...m,
+        read_only: Boolean(m.read_only),
+        user_mountable: Boolean(m.user_mountable),
+      })),
+    });
+  });
+
+  router.post('/servers/:id/mounts', (req, res) => {
+    const id = Number(req.params.id);
+    const mountId = Number(req.body?.mount_id);
+    if (!Number.isInteger(id) || !Number.isInteger(mountId)) {
+      return res.status(400).json({ error: 'Valid server and mount ID required.' });
+    }
+    db.prepare('INSERT OR IGNORE INTO server_mounts (server_id, mount_id) VALUES (?, ?)').run(id, mountId);
+    return res.status(201).json({ server_id: id, mount_id: mountId });
+  });
+
+  router.delete('/servers/:id/mounts/:mountId', (req, res) => {
+    const id = Number(req.params.id);
+    const mountId = Number(req.params.mountId);
+    db.prepare('DELETE FROM server_mounts WHERE server_id = ? AND mount_id = ?').run(id, mountId);
+    return res.json({ deletedMountId: mountId });
+  });
+
   // =========================================================================
-  // 6. USERS MANAGEMENT (Roles, Reset Password, Delete)
+  // 6. USERS MANAGEMENT (Create, Edit, Roles, Reset Password, Delete)
   // =========================================================================
 
   router.get('/users', (_req, res) => {
@@ -929,6 +1234,70 @@ export function createAdminRouter(
       )
       .all() as Array<DbUser & { server_count: number }>;
     res.json({ users: rows.map(toPublicUser) });
+  });
+
+  router.post('/users', async (req: AuthedRequest, res) => {
+    try {
+      const username = String(req.body?.username ?? '').trim();
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const password = String(req.body?.password ?? '');
+      const roleReq = String(req.body?.role ?? 'USER').toUpperCase();
+      const role: UserRole = roleReq === 'ADMIN' ? 'ADMIN' : 'USER';
+
+      const uErr = validateUsername(username);
+      if (uErr) return res.status(400).json({ error: uErr });
+      const eErr = validateEmail(email);
+      if (eErr) return res.status(400).json({ error: eErr });
+      const pErr = validatePassword(password);
+      if (pErr) return res.status(400).json({ error: pErr });
+
+      const existing = db.prepare('SELECT id FROM users WHERE username = ? OR email = ?').get(username, email);
+      if (existing) return res.status(409).json({ error: 'Username or email is already registered.' });
+
+      const hash = await bcrypt.hash(password, 12);
+      const defaultTheme = validateTheme(getPanelSetting('default_theme')) ?? 'cyber';
+      const info = db
+        .prepare('INSERT INTO users (username, email, password_hash, role, is_owner, theme) VALUES (?, ?, ?, ?, 0, ?)')
+        .run(username, email, hash, role, defaultTheme);
+      const created = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(info.lastInsertRowid)) as DbUser;
+      return res.status(201).json({ user: toPublicUser({ ...created, server_count: 0 }) });
+    } catch {
+      return res.status(500).json({ error: 'Unable to create user.' });
+    }
+  });
+
+  router.patch('/users/:id', (req: AuthedRequest, res) => {
+    const targetId = Number(req.params.id);
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as DbUser | undefined;
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+
+    const username = req.body?.username !== undefined ? String(req.body.username).trim() : target.username;
+    const email = req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : target.email;
+
+    const uErr = validateUsername(username);
+    if (uErr) return res.status(400).json({ error: uErr });
+    const eErr = validateEmail(email);
+    if (eErr) return res.status(400).json({ error: eErr });
+
+    if (target.is_owner && !req.user!.is_owner) {
+      return res.status(403).json({ error: 'Only the OWNER can edit the OWNER profile.' });
+    }
+
+    let nextRole: UserRole = target.role;
+    if (req.body?.role !== undefined && String(req.body.role) !== target.role) {
+      const requestedRole = String(req.body.role) as UserRole;
+      const check = canModifyUserRole(req.user!.role, req.user!.id, target.id, Boolean(target.is_owner), requestedRole);
+      if (!check.allowed) return res.status(403).json({ error: check.reason });
+      nextRole = requestedRole;
+    }
+
+    try {
+      db.prepare('UPDATE users SET username = ?, email = ?, role = ? WHERE id = ?').run(username, email, nextRole, target.id);
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id) as DbUser;
+      return res.json({ user: toPublicUser(updated) });
+    } catch {
+      return res.status(409).json({ error: 'Username or email is already taken by another user.' });
+    }
   });
 
   router.patch('/users/:id/role', (req: AuthedRequest, res) => {
@@ -987,14 +1356,345 @@ export function createAdminRouter(
   });
 
   // =========================================================================
-  // 7. PANEL SETTINGS & PANEL CLOUDFLARED TUNNEL
+  // 7. APPLICATION API KEYS (ptla_... Admin Automation Tokens)
+  // =========================================================================
+
+  router.get('/api-keys', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT k.id, k.identifier, k.memo, k.permissions_json, k.last_used_at, k.created_at,
+                u.username AS creator_username
+         FROM application_api_keys k
+         JOIN users u ON u.id = k.user_id
+         ORDER BY k.id DESC`
+      )
+      .all() as Array<{
+        id: number;
+        identifier: string;
+        memo: string;
+        permissions_json: string;
+        last_used_at: string | null;
+        created_at: string;
+        creator_username: string;
+      }>;
+
+    const keys = rows.map((r) => ({
+      id: r.id,
+      identifier: r.identifier,
+      memo: r.memo,
+      permissions: normalizeApplicationApiPermissions(JSON.parse(r.permissions_json || '{}')),
+      last_used_at: r.last_used_at,
+      created_at: r.created_at,
+      creator_username: r.creator_username,
+    }));
+    return res.json({ keys });
+  });
+
+  router.post('/api-keys', (req: AuthedRequest, res) => {
+    const memo = String(req.body?.memo ?? '').trim();
+    if (memo.length < 2 || memo.length > 100) {
+      return res.status(400).json({ error: 'Memo/description must be between 2 and 100 characters.' });
+    }
+    const permissions = normalizeApplicationApiPermissions(req.body?.permissions);
+    const { fullKey, identifier, keyHash } = generateApplicationApiKey();
+
+    const info = db
+      .prepare(
+        `INSERT INTO application_api_keys (user_id, identifier, key_hash, memo, permissions_json)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(req.user!.id, identifier, keyHash, memo, JSON.stringify(permissions));
+
+    const created = db
+      .prepare(
+        `SELECT k.id, k.identifier, k.memo, k.permissions_json, k.last_used_at, k.created_at,
+                u.username AS creator_username
+         FROM application_api_keys k
+         JOIN users u ON u.id = k.user_id
+         WHERE k.id = ?`
+      )
+      .get(Number(info.lastInsertRowid)) as {
+        id: number;
+        identifier: string;
+        memo: string;
+        permissions_json: string;
+        last_used_at: string | null;
+        created_at: string;
+        creator_username: string;
+      };
+
+    return res.status(201).json({
+      apiKey: {
+        id: created.id,
+        identifier: created.identifier,
+        memo: created.memo,
+        permissions,
+        last_used_at: created.last_used_at,
+        created_at: created.created_at,
+        creator_username: created.creator_username,
+      },
+      plainTextToken: fullKey,
+    });
+  });
+
+  router.delete('/api-keys/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid key ID.' });
+    const info = db.prepare('DELETE FROM application_api_keys WHERE id = ?').run(id);
+    if (info.changes === 0) return res.status(404).json({ error: 'Application API key not found.' });
+    return res.json({ deletedId: id });
+  });
+
+  // =========================================================================
+  // 8. DATABASE HOSTS (MySQL / MariaDB Provisioning Hosts)
+  // =========================================================================
+
+  const serializeDbHost = (row: DbDatabaseHost & { node_name?: string | null; database_count?: number }) => ({
+    id: row.id,
+    name: row.name,
+    host: row.host,
+    port: row.port,
+    username: row.username,
+    has_password: Boolean(row.password),
+    max_databases: row.max_databases,
+    node_id: row.node_id,
+    node_name: row.node_name ?? null,
+    database_count: Number(row.database_count ?? 0),
+    created_at: row.created_at,
+  });
+
+  router.get('/database-hosts', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT dh.*, n.name AS node_name,
+                (SELECT COUNT(*) FROM server_databases sd WHERE sd.database_host_id = dh.id) AS database_count
+         FROM database_hosts dh
+         LEFT JOIN nodes n ON n.id = dh.node_id
+         ORDER BY dh.id ASC`
+      )
+      .all() as Array<DbDatabaseHost & { node_name?: string | null; database_count?: number }>;
+    return res.json({ hosts: rows.map(serializeDbHost) });
+  });
+
+  router.post('/database-hosts', (req, res) => {
+    const name = String(req.body?.name ?? '').trim();
+    const host = String(req.body?.host ?? '').trim();
+    const port = Number(req.body?.port ?? 3306);
+    const username = String(req.body?.username ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    const maxDatabases = Math.max(0, Number(req.body?.max_databases ?? 0) || 0);
+    const nodeId = req.body?.node_id ? Number(req.body.node_id) : null;
+
+    if (name.length < 2 || name.length > 64) return res.status(400).json({ error: 'Database host name must be 2–64 chars.' });
+    if (!validateFqdn(host)) return res.status(400).json({ error: 'Enter a valid MySQL/MariaDB host IP or domain.' });
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'Port must be 1–65535.' });
+    if (username.length < 1 || username.length > 64) return res.status(400).json({ error: 'Database admin username is required.' });
+
+    try {
+      const info = db
+        .prepare(
+          `INSERT INTO database_hosts (name, host, port, username, password, max_databases, node_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(name, host, port, username, password, Math.round(maxDatabases), nodeId);
+      const created = db
+        .prepare(
+          `SELECT dh.*, n.name AS node_name, 0 AS database_count
+           FROM database_hosts dh
+           LEFT JOIN nodes n ON n.id = dh.node_id
+           WHERE dh.id = ?`
+        )
+        .get(Number(info.lastInsertRowid)) as DbDatabaseHost & { node_name?: string | null; database_count?: number };
+      return res.status(201).json({ host: serializeDbHost(created) });
+    } catch {
+      return res.status(409).json({ error: 'A database host with that name already exists.' });
+    }
+  });
+
+  router.patch('/database-hosts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM database_hosts WHERE id = ?').get(id) as DbDatabaseHost | undefined;
+    if (!existing) return res.status(404).json({ error: 'Database host not found.' });
+
+    const name = String(req.body?.name ?? existing.name).trim();
+    const host = String(req.body?.host ?? existing.host).trim();
+    const port = req.body?.port !== undefined ? Number(req.body.port) : existing.port;
+    const username = String(req.body?.username ?? existing.username).trim();
+    const password =
+      typeof req.body?.password === 'string' && req.body.password.length > 0
+        ? req.body.password
+        : existing.password;
+    const maxDatabases = req.body?.max_databases !== undefined ? Math.max(0, Number(req.body.max_databases) || 0) : existing.max_databases;
+    const nodeId = req.body?.node_id !== undefined ? (req.body.node_id ? Number(req.body.node_id) : null) : existing.node_id;
+
+    if (name.length < 2 || !validateFqdn(host) || !Number.isInteger(port) || port < 1 || port > 65535 || !username) {
+      return res.status(400).json({ error: 'Invalid database host parameters.' });
+    }
+
+    try {
+      db.prepare(
+        `UPDATE database_hosts
+         SET name = ?, host = ?, port = ?, username = ?, password = ?, max_databases = ?, node_id = ?
+         WHERE id = ?`
+      ).run(name, host, port, username, password, Math.round(maxDatabases), nodeId, id);
+      const updated = db
+        .prepare(
+          `SELECT dh.*, n.name AS node_name,
+                  (SELECT COUNT(*) FROM server_databases sd WHERE sd.database_host_id = dh.id) AS database_count
+           FROM database_hosts dh
+           LEFT JOIN nodes n ON n.id = dh.node_id
+           WHERE dh.id = ?`
+        )
+        .get(id) as DbDatabaseHost & { node_name?: string | null; database_count?: number };
+      return res.json({ host: serializeDbHost(updated) });
+    } catch {
+      return res.status(409).json({ error: 'A database host with that name already exists.' });
+    }
+  });
+
+  router.delete('/database-hosts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const used = db.prepare('SELECT COUNT(*) as c FROM server_databases WHERE database_host_id = ?').get(id) as { c: number };
+    if (used.c > 0) {
+      return res.status(409).json({ error: `Cannot delete host while ${used.c} server database(s) depend on it.` });
+    }
+    db.prepare('DELETE FROM database_hosts WHERE id = ?').run(id);
+    return res.json({ deletedId: id });
+  });
+
+  // =========================================================================
+  // 9. MOUNTS (Shared Host Directory Mounts for Eggs, Nodes, & Servers)
+  // =========================================================================
+
+  const hydrateMount = (m: DbMount) => {
+    const eggIds = (db.prepare('SELECT egg_id FROM mount_eggs WHERE mount_id = ?').all(m.id) as Array<{ egg_id: number }>).map(
+      (r) => r.egg_id
+    );
+    const nodeIds = (db.prepare('SELECT node_id FROM mount_nodes WHERE mount_id = ?').all(m.id) as Array<{ node_id: number }>).map(
+      (r) => r.node_id
+    );
+    const serverCount = (db.prepare('SELECT COUNT(*) as c FROM server_mounts WHERE mount_id = ?').get(m.id) as { c: number }).c;
+    return {
+      ...m,
+      read_only: Boolean(m.read_only),
+      user_mountable: Boolean(m.user_mountable),
+      egg_ids: eggIds,
+      node_ids: nodeIds,
+      server_count: serverCount,
+    };
+  };
+
+  router.get('/mounts', (_req, res) => {
+    const rows = db.prepare('SELECT * FROM mounts ORDER BY id DESC').all() as DbMount[];
+    return res.json({ mounts: rows.map(hydrateMount) });
+  });
+
+  router.post('/mounts', (req, res) => {
+    const name = String(req.body?.name ?? '').trim();
+    const description = String(req.body?.description ?? '').trim().slice(0, 240);
+    const sourceCheck = validateSafeMountPath(String(req.body?.source_path ?? ''));
+    const targetCheck = validateSafeMountPath(String(req.body?.target_path ?? ''));
+    const readOnly = req.body?.read_only ? 1 : 0;
+    const userMountable = req.body?.user_mountable ? 1 : 0;
+
+    if (name.length < 2 || name.length > 64) return res.status(400).json({ error: 'Mount name must be 2–64 characters.' });
+    if (!sourceCheck.valid) return res.status(400).json({ error: `Source: ${sourceCheck.error}` });
+    if (!targetCheck.valid) return res.status(400).json({ error: `Target: ${targetCheck.error}` });
+
+    try {
+      const info = db
+        .prepare(
+          `INSERT INTO mounts (uuid, name, description, source_path, target_path, read_only, user_mountable)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(generateLongUuid(), name, description, sourceCheck.normalized!, targetCheck.normalized!, readOnly, userMountable);
+      const mountId = Number(info.lastInsertRowid);
+
+      const eggIds: number[] = Array.isArray(req.body?.egg_ids) ? req.body.egg_ids.map(Number).filter(Number.isInteger) : [];
+      const nodeIds: number[] = Array.isArray(req.body?.node_ids) ? req.body.node_ids.map(Number).filter(Number.isInteger) : [];
+      for (const eid of eggIds) db.prepare('INSERT OR IGNORE INTO mount_eggs (mount_id, egg_id) VALUES (?, ?)').run(mountId, eid);
+      for (const nid of nodeIds) db.prepare('INSERT OR IGNORE INTO mount_nodes (mount_id, node_id) VALUES (?, ?)').run(mountId, nid);
+
+      const created = db.prepare('SELECT * FROM mounts WHERE id = ?').get(mountId) as DbMount;
+      return res.status(201).json({ mount: hydrateMount(created) });
+    } catch {
+      return res.status(409).json({ error: 'A mount with that name already exists.' });
+    }
+  });
+
+  router.patch('/mounts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM mounts WHERE id = ?').get(id) as DbMount | undefined;
+    if (!existing) return res.status(404).json({ error: 'Mount not found.' });
+
+    const name = String(req.body?.name ?? existing.name).trim();
+    const description = String(req.body?.description ?? existing.description).trim().slice(0, 240);
+    const sourceCheck = validateSafeMountPath(String(req.body?.source_path ?? existing.source_path));
+    const targetCheck = validateSafeMountPath(String(req.body?.target_path ?? existing.target_path));
+    const readOnly = req.body?.read_only !== undefined ? (req.body.read_only ? 1 : 0) : existing.read_only;
+    const userMountable = req.body?.user_mountable !== undefined ? (req.body.user_mountable ? 1 : 0) : existing.user_mountable;
+
+    if (name.length < 2 || !sourceCheck.valid || !targetCheck.valid) {
+      return res.status(400).json({ error: sourceCheck.error || targetCheck.error || 'Invalid mount fields.' });
+    }
+
+    try {
+      db.prepare(
+        `UPDATE mounts SET name = ?, description = ?, source_path = ?, target_path = ?, read_only = ?, user_mountable = ? WHERE id = ?`
+      ).run(name, description, sourceCheck.normalized!, targetCheck.normalized!, readOnly, userMountable, id);
+
+      if (Array.isArray(req.body?.egg_ids)) {
+        db.prepare('DELETE FROM mount_eggs WHERE mount_id = ?').run(id);
+        for (const eid of req.body.egg_ids.map(Number).filter(Number.isInteger)) {
+          db.prepare('INSERT OR IGNORE INTO mount_eggs (mount_id, egg_id) VALUES (?, ?)').run(id, eid);
+        }
+      }
+      if (Array.isArray(req.body?.node_ids)) {
+        db.prepare('DELETE FROM mount_nodes WHERE mount_id = ?').run(id);
+        for (const nid of req.body.node_ids.map(Number).filter(Number.isInteger)) {
+          db.prepare('INSERT OR IGNORE INTO mount_nodes (mount_id, node_id) VALUES (?, ?)').run(id, nid);
+        }
+      }
+
+      const updated = db.prepare('SELECT * FROM mounts WHERE id = ?').get(id) as DbMount;
+      return res.json({ mount: hydrateMount(updated) });
+    } catch {
+      return res.status(409).json({ error: 'A mount with that name already exists.' });
+    }
+  });
+
+  router.delete('/mounts/:id', (req, res) => {
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM mounts WHERE id = ?').run(id);
+    return res.json({ deletedId: id });
+  });
+
+  // =========================================================================
+  // 10. PANEL SETTINGS (General, Mail/SMTP, Advanced/Tunnels)
   // =========================================================================
 
   const serializePanelSettings = () => {
     const cfToken = getPanelSetting('panel_cloudflared_token');
-    const panelDomain = getPanelSetting('panel_domain');
+    const smtpPass = getPanelSetting('smtp_password');
+    const defaultPortRaw = Number(getPanelSetting('default_daemon_port'));
     return {
-      panel_domain: panelDomain,
+      // General
+      panel_name: getPanelSetting('panel_name') || 'TigerCloud Panel',
+      panel_logo_url: getPanelSetting('panel_logo_url') || '',
+      default_theme: validateTheme(getPanelSetting('default_theme')) ?? 'cyber',
+      registration_enabled: getPanelSetting('registration_enabled') !== 'false',
+      // Mail / SMTP
+      smtp_host: getPanelSetting('smtp_host') || '',
+      smtp_port: Number(getPanelSetting('smtp_port')) || 587,
+      smtp_username: getPanelSetting('smtp_username') || '',
+      has_smtp_password: smtpPass.length > 0,
+      smtp_encryption: (getPanelSetting('smtp_encryption') || 'tls') as 'tls' | 'ssl' | 'none',
+      smtp_from_address: getPanelSetting('smtp_from_address') || 'noreply@tigercloud.io',
+      smtp_from_name: getPanelSetting('smtp_from_name') || 'TigerCloud Panel',
+      // Advanced / Tunnels
+      panel_domain: getPanelSetting('panel_domain') || '',
+      default_daemon_port: Number.isInteger(defaultPortRaw) && defaultPortRaw >= 1020 ? defaultPortRaw : DEFAULT_DAEMON_PORT,
+      tunnels_enabled: getPanelSetting('tunnels_enabled') !== 'false',
       has_cloudflared_token: cfToken.length > 0,
       cloudflared_token_preview: maskSecretToken(cfToken),
       cloudflared: runtime.panelCloudflared.getStatus(),
@@ -1006,16 +1706,83 @@ export function createAdminRouter(
   });
 
   router.patch('/settings', (req, res) => {
-    const panelDomain =
-      req.body?.panel_domain !== undefined
-        ? String(req.body.panel_domain).trim().toLowerCase()
-        : getPanelSetting('panel_domain');
-
-    if (!validateSubdomain(panelDomain)) {
-      return res.status(400).json({ error: 'Enter a valid Panel custom domain (e.g. panel.tigercloud.in).' });
+    // General Tab
+    if (req.body?.panel_name !== undefined) {
+      const name = String(req.body.panel_name).trim().slice(0, 64);
+      if (name.length < 2) return res.status(400).json({ error: 'Panel Name must be at least 2 characters.' });
+      setPanelSetting('panel_name', name);
+    }
+    if (req.body?.panel_logo_url !== undefined) {
+      const logoUrl = String(req.body.panel_logo_url).trim();
+      if (!validateLogoUrl(logoUrl)) {
+        return res.status(400).json({ error: 'Panel Logo URL must start with https://, http://, or /.' });
+      }
+      setPanelSetting('panel_logo_url', logoUrl);
+    }
+    if (req.body?.default_theme !== undefined) {
+      const validTheme = validateTheme(req.body.default_theme);
+      if (!validTheme) return res.status(400).json({ error: 'Invalid default theme.' });
+      setPanelSetting('default_theme', validTheme);
+    }
+    if (req.body?.registration_enabled !== undefined) {
+      setPanelSetting('registration_enabled', req.body.registration_enabled ? 'true' : 'false');
     }
 
-    setPanelSetting('panel_domain', panelDomain);
+    // Mail / SMTP Tab
+    if (req.body?.smtp_host !== undefined) {
+      const smtpHost = String(req.body.smtp_host).trim();
+      if (smtpHost && !validateFqdn(smtpHost)) return res.status(400).json({ error: 'Enter a valid SMTP hostname.' });
+      setPanelSetting('smtp_host', smtpHost);
+    }
+    if (req.body?.smtp_port !== undefined) {
+      const smtpPort = Number(req.body.smtp_port);
+      if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+        return res.status(400).json({ error: 'SMTP port must be between 1 and 65535.' });
+      }
+      setPanelSetting('smtp_port', String(smtpPort));
+    }
+    if (req.body?.smtp_username !== undefined) {
+      setPanelSetting('smtp_username', String(req.body.smtp_username).trim().slice(0, 120));
+    }
+    if (req.body?.clear_smtp_password === true) {
+      setPanelSetting('smtp_password', '');
+    } else if (typeof req.body?.smtp_password === 'string' && req.body.smtp_password.length > 0) {
+      setPanelSetting('smtp_password', req.body.smtp_password);
+    }
+    if (req.body?.smtp_encryption !== undefined) {
+      const enc = String(req.body.smtp_encryption).toLowerCase();
+      setPanelSetting('smtp_encryption', enc === 'ssl' ? 'ssl' : enc === 'none' ? 'none' : 'tls');
+    }
+    if (req.body?.smtp_from_address !== undefined) {
+      const addr = String(req.body.smtp_from_address).trim();
+      if (addr) {
+        const err = validateEmail(addr);
+        if (err) return res.status(400).json({ error: `From address: ${err}` });
+      }
+      setPanelSetting('smtp_from_address', addr);
+    }
+    if (req.body?.smtp_from_name !== undefined) {
+      setPanelSetting('smtp_from_name', String(req.body.smtp_from_name).trim().slice(0, 80));
+    }
+
+    // Advanced / Tunnels Tab
+    if (req.body?.panel_domain !== undefined) {
+      const panelDomain = String(req.body.panel_domain).trim().toLowerCase();
+      if (!validateSubdomain(panelDomain)) {
+        return res.status(400).json({ error: 'Enter a valid Panel custom domain (e.g. panel.tigercloud.in).' });
+      }
+      setPanelSetting('panel_domain', panelDomain);
+    }
+    if (req.body?.default_daemon_port !== undefined) {
+      const dPort = Number(req.body.default_daemon_port);
+      if (!validateDaemonPort(dPort)) {
+        return res.status(400).json({ error: 'Default Daemon Port must be between 1020 and 65535.' });
+      }
+      setPanelSetting('default_daemon_port', String(dPort));
+    }
+    if (req.body?.tunnels_enabled !== undefined) {
+      setPanelSetting('tunnels_enabled', req.body.tunnels_enabled ? 'true' : 'false');
+    }
 
     if (req.body?.clear_cloudflared_token === true) {
       setPanelSetting('panel_cloudflared_token', '');
@@ -1030,6 +1797,67 @@ export function createAdminRouter(
     }
 
     return res.json({ settings: serializePanelSettings() });
+  });
+
+  router.post('/settings/mail/test', async (req: AuthedRequest, res) => {
+    const smtpHost = String(req.body?.smtp_host ?? getPanelSetting('smtp_host')).trim();
+    const smtpPort = Number(req.body?.smtp_port ?? (Number(getPanelSetting('smtp_port')) || 587));
+    const encryption = String(req.body?.smtp_encryption ?? (getPanelSetting('smtp_encryption') || 'tls')).toLowerCase();
+    const recipient = String(req.body?.to ?? req.user?.email ?? '').trim();
+
+    if (!smtpHost || !validateFqdn(smtpHost)) {
+      return res.status(400).json({ error: 'Configure a valid SMTP host before testing.' });
+    }
+    if (smtpHost === '169.254.169.254' || smtpHost.startsWith('169.254.')) {
+      return res.status(400).json({ error: 'SMTP host address is blocked.' });
+    }
+    if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+      return res.status(400).json({ error: 'Invalid SMTP port.' });
+    }
+
+    const startTime = Date.now();
+    try {
+      const banner = await new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const finish = (err: Error | null, msg?: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          if (err) reject(err);
+          else resolve(msg || 'Connected');
+        };
+
+        const socket =
+          encryption === 'ssl'
+            ? tls.connect({ host: smtpHost, port: smtpPort, servername: smtpHost, rejectUnauthorized: false })
+            : net.createConnection({ host: smtpHost, port: smtpPort });
+
+        const timer = setTimeout(() => {
+          finish(new Error(`Timed out connecting to ${smtpHost}:${smtpPort} after 4.5s.`));
+        }, 4500);
+
+        socket.on('error', (err) => finish(err));
+        socket.once('data', (chunk) => {
+          const line = chunk.toString('utf8').trim().split('\n')[0] || '220 Ready';
+          socket.write('QUIT\r\n');
+          finish(null, line);
+        });
+      });
+
+      const latencyMs = Date.now() - startTime;
+      return res.json({
+        ok: true,
+        message: `SMTP handshake succeeded with ${smtpHost}:${smtpPort} in ${latencyMs}ms (${banner.slice(0, 80)}). Ready to deliver to ${recipient}.`,
+        latencyMs,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'SMTP connection failed.';
+      return res.status(400).json({
+        ok: false,
+        error: `SMTP test failed for ${smtpHost}:${smtpPort}: ${msg}`,
+      });
+    }
   });
 
   router.post('/settings/cloudflared/restart', (_req, res) => {

@@ -453,15 +453,22 @@ export function createClientServersRouter(
     const dbName = `s${srv.id}_${rawName.toLowerCase()}`;
     const username = `u${srv.id}_${crypto.randomBytes(4).toString('hex')}`;
     const password = crypto.randomBytes(16).toString('base64url');
-    const host = srv.node_fqdn ?? '127.0.0.1';
+
+    const dbHost = (db
+      .prepare('SELECT * FROM database_hosts WHERE node_id = ? OR node_id IS NULL ORDER BY CASE WHEN node_id = ? THEN 0 ELSE 1 END, id ASC LIMIT 1')
+      .get(srv.node_id, srv.node_id) as { id: number; host: string; port: number } | undefined);
+
+    const host = dbHost?.host ?? srv.node_fqdn ?? '127.0.0.1';
+    const port = dbHost?.port ?? 3306;
+    const hostId = dbHost?.id ?? null;
 
     try {
       const info = db
         .prepare(
-          `INSERT INTO server_databases (server_id, name, username, password, host, port, remote)
-           VALUES (?, ?, ?, ?, ?, 3306, ?)`
+          `INSERT INTO server_databases (server_id, name, username, password, host, port, remote, database_host_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(srv.id, dbName, username, password, host, remote);
+        .run(srv.id, dbName, username, password, host, port, remote, hostId);
       const created = db.prepare('SELECT * FROM server_databases WHERE id = ?').get(Number(info.lastInsertRowid));
       return res.status(201).json({ database: created });
     } catch {

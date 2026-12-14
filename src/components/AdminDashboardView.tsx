@@ -1,33 +1,29 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Activity,
-  Globe2,
-  HardDrive,
-  Layers,
-  Server,
-  Settings,
-  Shield,
-  Users,
-} from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
   AdminOverview,
+  ApplicationApiKeyItem,
+  DatabaseHostItem,
   LocationItem,
+  MountItem,
   NestItem,
   NodeItem,
   ServerItem,
   User,
 } from '../types';
+import { AdminApiKeysSection } from './AdminApiKeysSection';
+import { AdminDatabasesSection } from './AdminDatabasesSection';
 import { AdminLocationsSection } from './AdminLocationsSection';
+import { AdminMountsSection } from './AdminMountsSection';
 import { AdminNestsEggsSection } from './AdminNestsEggsSection';
 import { AdminNodesSection } from './AdminNodesSection';
-import { AdminOverviewSection } from './AdminOverviewSection';
+import { AdminOverviewSection, AdminSectionTab } from './AdminOverviewSection';
 import { AdminServersSection } from './AdminServersSection';
 import { AdminSettingsSection } from './AdminSettingsSection';
 import { AdminUsersSection } from './AdminUsersSection';
 import { useToast } from './ToastProvider';
 
-export type AdminTab = 'overview' | 'locations' | 'nodes' | 'nests' | 'servers' | 'users' | 'settings';
+export type AdminTab = AdminSectionTab;
 
 interface AdminDashboardViewProps {
   token: string;
@@ -35,6 +31,7 @@ interface AdminDashboardViewProps {
   activeTab: AdminTab;
   onChangeTab: (tab: AdminTab) => void;
   onSelectServer: (id: number) => void;
+  onPanelBrandingUpdated?: () => void;
 }
 
 export function AdminDashboardView({
@@ -43,6 +40,7 @@ export function AdminDashboardView({
   activeTab,
   onChangeTab,
   onSelectServer,
+  onPanelBrandingUpdated,
 }: AdminDashboardViewProps) {
   const { notify } = useToast();
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -51,17 +49,23 @@ export function AdminDashboardView({
   const [nests, setNests] = useState<NestItem[]>([]);
   const [servers, setServers] = useState<ServerItem[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [apiKeys, setApiKeys] = useState<ApplicationApiKeyItem[]>([]);
+  const [databaseHosts, setDatabaseHosts] = useState<DatabaseHostItem[]>([]);
+  const [mounts, setMounts] = useState<MountItem[]>([]);
 
   const loadAll = useCallback(
     async (silent = false) => {
       try {
-        const [ov, loc, nd, ns, srv, usr] = await Promise.all([
+        const [ov, loc, nd, ns, srv, usr, keysRes, dbhRes, mntRes] = await Promise.all([
           apiRequest<AdminOverview>('/api/admin/overview', { token }),
           apiRequest<{ locations: LocationItem[] }>('/api/admin/locations', { token }),
           apiRequest<{ nodes: NodeItem[] }>('/api/admin/nodes', { token }),
           apiRequest<{ nests: NestItem[] }>('/api/admin/nests', { token }),
           apiRequest<{ servers: ServerItem[] }>('/api/admin/servers', { token }),
           apiRequest<{ users: User[] }>('/api/admin/users', { token }),
+          apiRequest<{ keys: ApplicationApiKeyItem[] }>('/api/admin/api-keys', { token }),
+          apiRequest<{ hosts: DatabaseHostItem[] }>('/api/admin/database-hosts', { token }),
+          apiRequest<{ mounts: MountItem[] }>('/api/admin/mounts', { token }),
         ]);
         setOverview(ov);
         setLocations(loc.locations);
@@ -69,6 +73,9 @@ export function AdminDashboardView({
         setNests(ns.nests);
         setServers(srv.servers);
         setUsers(usr.users);
+        setApiKeys(keysRes.keys);
+        setDatabaseHosts(dbhRes.hosts);
+        setMounts(mntRes.mounts);
       } catch (err: unknown) {
         if (!silent) {
           notify(err instanceof Error ? err.message : 'Unable to load admin data.', 'error');
@@ -80,66 +87,29 @@ export function AdminDashboardView({
 
   useEffect(() => {
     loadAll();
-    const timer = window.setInterval(() => loadAll(true), 3000);
+    const timer = window.setInterval(() => loadAll(true), 4000);
     return () => window.clearInterval(timer);
   }, [loadAll]);
 
-  const tabs: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'overview', label: 'Overview', icon: Activity },
-    { id: 'locations', label: 'Locations', icon: Globe2 },
-    { id: 'nodes', label: 'Nodes', icon: HardDrive },
-    { id: 'nests', label: 'Nests & Eggs', icon: Layers },
-    { id: 'servers', label: 'Servers', icon: Server },
-    { id: 'users', label: 'Users', icon: Users },
-    { id: 'settings', label: 'Settings', icon: Settings },
-  ];
-
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <Shield className="w-5 h-5 text-[#FFD700]" aria-hidden="true" />
-            <h1 className="font-display text-2xl font-bold text-white tracking-tight">
-              Admin & Owner Control Center
-            </h1>
-          </div>
-          <p className="text-sm text-slate-400 mt-1">
-            Manage Docker nodes, container eggs, game servers, and user permissions.
-          </p>
-        </div>
-      </div>
-
-      {/* Section tabs */}
-      <div
-        role="tablist"
-        aria-label="Admin control center sections"
-        className="flex items-center gap-1 border-b border-slate-800 overflow-x-auto pb-px"
-      >
-        {tabs.map((t) => {
-          const Icon = t.icon;
-          const active = activeTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onChangeTab(t.id)}
-              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                active
-                  ? 'border-[#FFD700] text-[#FFD700]'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{t.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {activeTab === 'overview' && <AdminOverviewSection overview={overview} />}
+      {activeTab === 'overview' && (
+        <AdminOverviewSection overview={overview} onNavigateTab={onChangeTab} />
+      )}
+      {activeTab === 'settings' && (
+        <AdminSettingsSection token={token} onSettingsUpdated={onPanelBrandingUpdated} />
+      )}
+      {activeTab === 'api' && (
+        <AdminApiKeysSection token={token} apiKeys={apiKeys} onRefresh={() => loadAll()} />
+      )}
+      {activeTab === 'databases' && (
+        <AdminDatabasesSection
+          token={token}
+          hosts={databaseHosts}
+          nodes={nodes}
+          onRefresh={() => loadAll()}
+        />
+      )}
       {activeTab === 'locations' && (
         <AdminLocationsSection token={token} locations={locations} onRefresh={() => loadAll()} />
       )}
@@ -148,11 +118,10 @@ export function AdminDashboardView({
           token={token}
           nodes={nodes}
           locations={locations}
+          servers={servers}
           onRefresh={() => loadAll()}
+          onOpenServer={onSelectServer}
         />
-      )}
-      {activeTab === 'nests' && (
-        <AdminNestsEggsSection token={token} nests={nests} onRefresh={() => loadAll()} />
       )}
       {activeTab === 'servers' && (
         <AdminServersSection
@@ -161,9 +130,10 @@ export function AdminDashboardView({
           users={users}
           nodes={nodes}
           nests={nests}
+          mounts={mounts}
+          databaseHosts={databaseHosts}
           onRefresh={() => loadAll()}
-          onSelectServer={onSelectServer}
-          onGoCreateNode={() => onChangeTab('nodes')}
+          onOpenServer={onSelectServer}
         />
       )}
       {activeTab === 'users' && (
@@ -174,7 +144,18 @@ export function AdminDashboardView({
           onRefresh={() => loadAll()}
         />
       )}
-      {activeTab === 'settings' && <AdminSettingsSection token={token} />}
+      {activeTab === 'mounts' && (
+        <AdminMountsSection
+          token={token}
+          mounts={mounts}
+          nests={nests}
+          nodes={nodes}
+          onRefresh={() => loadAll()}
+        />
+      )}
+      {activeTab === 'nests' && (
+        <AdminNestsEggsSection token={token} nests={nests} onRefresh={() => loadAll()} />
+      )}
     </div>
   );
 }

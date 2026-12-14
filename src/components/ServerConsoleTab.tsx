@@ -38,6 +38,7 @@ import {
   TelemetryPoint,
   TunnelStatus,
 } from '../types';
+import { useTheme } from './ThemeProvider';
 import { useToast } from './ToastProvider';
 
 interface ServerConsoleTabProps {
@@ -61,6 +62,7 @@ function formatClock(ts: number): string {
 
 export function ServerConsoleTab({ server, token, onStatusChange }: ServerConsoleTabProps) {
   const { notify } = useToast();
+  const { themeMeta } = useTheme();
   const [status, setStatus] = useState<ServerItem['status']>(server.status);
   const [engineMode, setEngineMode] = useState<'daemon' | 'docker' | 'offline'>(
     server.engineMode ?? 'offline'
@@ -510,7 +512,7 @@ export function ServerConsoleTab({ server, token, onStatusChange }: ServerConsol
         <div
           ref={logBoxRef}
           data-testid="console-output"
-          className="h-[360px] overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-1 bg-[#060911]"
+          className="tc-console-preserve h-[360px] overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-1 bg-[#060911]"
         >
           {logs.length === 0 ? (
             <div className="text-slate-500">
@@ -589,21 +591,26 @@ export function ServerConsoleTab({ server, token, onStatusChange }: ServerConsol
             <AreaChart data={chartData} margin={{ top: 4, right: 6, left: -24, bottom: 0 }}>
               <defs>
                 <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#00F0FF" stopOpacity={0.35} />
-                  <stop offset="95%" stopColor="#00F0FF" stopOpacity={0} />
+                  <stop offset="5%" stopColor={themeMeta.accent} stopOpacity={0.35} />
+                  <stop offset="95%" stopColor={themeMeta.accent} stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={themeMeta.chartGrid} vertical={false} />
               <XAxis dataKey="time" hide />
               <YAxis domain={[0, Math.max(100, server.cpu_percent)]} tick={{ fill: '#64748B', fontSize: 10 }} />
               <Tooltip
-                contentStyle={{ backgroundColor: '#0B0F19', border: '1px solid #334155', fontSize: 11 }}
+                contentStyle={{
+                  backgroundColor: 'var(--tc-card)',
+                  border: '1px solid var(--tc-border)',
+                  color: 'var(--tc-text)',
+                  fontSize: 11,
+                }}
               />
               <Area
                 type="monotone"
                 dataKey="cpu"
                 name="CPU %"
-                stroke="#00F0FF"
+                stroke={themeMeta.accent}
                 strokeWidth={2}
                 fill="url(#cpuGrad)"
                 isAnimationActive={false}
@@ -628,21 +635,26 @@ export function ServerConsoleTab({ server, token, onStatusChange }: ServerConsol
             <AreaChart data={chartData} margin={{ top: 4, right: 6, left: -16, bottom: 0 }}>
               <defs>
                 <linearGradient id="ramGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#3B82F6" stopOpacity={0.35} />
-                  <stop offset="95%" stopColor="#3B82F6" stopOpacity={0} />
+                  <stop offset="5%" stopColor={themeMeta.secondary} stopOpacity={0.35} />
+                  <stop offset="95%" stopColor={themeMeta.secondary} stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={themeMeta.chartGrid} vertical={false} />
               <XAxis dataKey="time" hide />
               <YAxis domain={[0, server.memory_mb]} tick={{ fill: '#64748B', fontSize: 10 }} />
               <Tooltip
-                contentStyle={{ backgroundColor: '#0B0F19', border: '1px solid #334155', fontSize: 11 }}
+                contentStyle={{
+                  backgroundColor: 'var(--tc-card)',
+                  border: '1px solid var(--tc-border)',
+                  color: 'var(--tc-text)',
+                  fontSize: 11,
+                }}
               />
               <Area
                 type="monotone"
                 dataKey="memoryMb"
                 name="RAM (MiB)"
-                stroke="#3B82F6"
+                stroke={themeMeta.secondary}
                 strokeWidth={2}
                 fill="url(#ramGrad)"
                 isAnimationActive={false}

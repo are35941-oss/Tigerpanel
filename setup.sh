@@ -2,17 +2,18 @@
 set -euo pipefail
 
 # ==============================================================================
-# TigerCloud Panel & Node Daemon — All-in-One & External Node Ubuntu/Debian Setup
-# Supports Ubuntu 22.04 / 24.04 & Debian 11 / 12
+# TigerCloud Panel & Multi-Node Daemon — Zero-Systemd Installer
+# Works on Standard VPS (Ubuntu/Debian), Docker Containers, GitHub Codespaces & Proot
 #
 # Quick CLI Modes:
-#   1) All-in-One (Panel + Local VPS Node auto-detected on Port 1020):
-#      sudo bash setup.sh --all
-#      sudo bash setup.sh --panel
-#   2) External Daemon Only (Add Extra VPS Node on Port 1020):
-#      sudo bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" [--cf-token="eyJ..."]
+#   1) All-in-One (Panel + Primary Local VPS Node on Port 1020):
+#      bash setup.sh --all
+#      bash setup.sh --panel
+#   2) External Multi-Node Daemon (Run 1 or many isolated Daemons on the same or separate VPS):
+#      bash <(curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigerpanel/main/setup.sh) \
+#        --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" --port="1020" --name="node-1"
 #   3) Panel Only (No local daemon):
-#      sudo bash setup.sh --panel-only
+#      bash setup.sh --panel-only
 # ==============================================================================
 
 CYAN='\033[1;36m'
@@ -23,50 +24,69 @@ BLUE='\033[1;34m'
 DIM='\033[0;37m'
 NC='\033[0m'
 
-APP_DIR="${APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-DAEMON_ENV_OPT="/opt/tigercloud/.env"
-DAEMON_ENV_LOCAL="${APP_DIR}/.env.daemon"
-DAEMON_ENV_ETC="/etc/tigercloud/.env.daemon"
-VOLUMES_DIR="/var/lib/tigercloud/volumes"
+REPO_URL="${TIGERCLOUD_REPO_URL:-https://github.com/are35941-oss/Tigerpanel.git}"
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+if [[ -n "${SCRIPT_SOURCE}" && -f "${SCRIPT_SOURCE}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_SOURCE}")" && pwd)"
+else
+  SCRIPT_DIR="$(pwd)"
+fi
+
+if [[ -n "${APP_DIR:-}" ]]; then
+  APP_DIR="${APP_DIR}"
+elif [[ -f "${SCRIPT_DIR}/package.json" && -f "${SCRIPT_DIR}/server.ts" ]]; then
+  APP_DIR="${SCRIPT_DIR}"
+elif [[ -f "$(pwd)/package.json" && -f "$(pwd)/server.ts" ]]; then
+  APP_DIR="$(pwd)"
+else
+  APP_DIR="/opt/tigercloud/app"
+fi
+
+NODES_ENV_BASE="/opt/tigercloud/nodes"
+VOLUMES_BASE="/var/lib/tigercloud/volumes"
+RUN_DIR="/tmp/tigercloud-run"
 
 CLI_MODE=""
 CLI_PANEL_URL=""
 CLI_NODE_TOKEN=""
 CLI_CF_TOKEN=""
 CLI_DAEMON_PORT="1020"
+CLI_PORT_EXPLICIT="false"
+CLI_NODE_NAME=""
 CLI_DOMAIN=""
 
 print_usage() {
   cat <<'EOF'
-TigerCloud Panel & Node Daemon Installer
+TigerCloud Panel & Multi-Node Daemon Installer (Zero-Systemd · PM2 + nohup fallback)
 
 Usage:
-  Interactive menu (3 modes):
-    sudo bash setup.sh
+  Interactive menu:
+    bash setup.sh
 
   1) Install Panel + Local Node (All-in-One, auto-detects VPS IP/RAM/Disk/CPU):
-    sudo bash setup.sh --all
-    sudo bash setup.sh --panel
+    bash setup.sh --all
+    bash setup.sh --panel
 
-  2) Install External Daemon Only (Add Extra VPS Node on Port 1020):
-    sudo bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx"
-    sudo bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" --cf-token="eyJ..."
+  2) Install Multi-Node Daemon (supports multiple isolated nodes on 1 or more machines):
+    bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" --port="1020" --name="node-1"
+    bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_yyyyy" --port="1021" --name="node-2"
 
   3) Install Panel Only (without local daemon):
-    sudo bash setup.sh --panel-only
+    bash setup.sh --panel-only
 
 Options:
-  --all                   Install Panel (Port 3000) + Local Node Daemon (Port 1020) All-in-One
-  --panel                 Alias for --all (or when combined with --daemon, specifies Panel URL)
+  --all                   Install Panel (Port 3000) + Primary Local Node Daemon (Port 1020)
+  --panel                 Alias for --all (or Panel URL when combined with --daemon)
   --panel=<URL>           TigerCloud Panel URL for --daemon mode (e.g. https://panel.tigercloud.in)
   --panel-only            Install only the TigerCloud Web Panel (no local daemon)
-  --daemon                Install and start an External Docker Node Daemon non-interactively
+  --daemon                Install and start an isolated Node Daemon non-interactively
   --token=<TOKEN>         Node Auth Token generated in Admin -> Nodes (tc_node_...)
+  --name=<NODE_SLUG>      Unique Node Slug for Multi-Node isolation (e.g. node-1, node-2)
+  --port=<PORT>           Daemon HTTP/WS port (default: 1020; auto-increments if already in use)
   --cf-token=<TOKEN>      Optional Cloudflare Tunnel (cloudflared) token
-  --port=<PORT>           Daemon HTTP/WS port (default: 1020)
   --domain=<DOMAIN>       Optional Panel domain for Nginx / APP_URL
   --playit                Install Playit.gg tunnel agent
-  --status                Show PM2, Docker & cloudflared status
+  --status                Show PM2 / background daemon, Docker & cloudflared status
   -h, --help              Show this help message
 EOF
 }
@@ -95,7 +115,6 @@ parse_args() {
         shift
         ;;
       --panel)
-        # Support both `--panel` (All-in-One installer) and `--daemon --panel <URL>`
         if [[ "${CLI_MODE}" == "daemon" && $# -ge 2 && "${2}" != --* ]]; then
           CLI_PANEL_URL="${2}"
           shift 2
@@ -115,6 +134,14 @@ parse_args() {
         CLI_NODE_TOKEN="${2:-}"
         shift 2
         ;;
+      --name=*)
+        CLI_NODE_NAME="${1#*=}"
+        shift
+        ;;
+      --name)
+        CLI_NODE_NAME="${2:-}"
+        shift 2
+        ;;
       --cf-token=*)
         CLI_CF_TOKEN="${1#*=}"
         shift
@@ -125,10 +152,12 @@ parse_args() {
         ;;
       --port=*)
         CLI_DAEMON_PORT="${1#*=}"
+        CLI_PORT_EXPLICIT="true"
         shift
         ;;
       --port)
         CLI_DAEMON_PORT="${2:-1020}"
+        CLI_PORT_EXPLICIT="true"
         shift 2
         ;;
       --domain=*)
@@ -160,15 +189,76 @@ parse_args() {
   done
 }
 
-require_root() {
-  if [[ "${EUID}" -ne 0 ]]; then
-    echo -e "${RED}[ERROR] Please run this installer as root (e.g., sudo bash setup.sh).${NC}"
-    exit 1
+has_systemd() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    return 0
+  else
+    return 1
   fi
 }
 
+run_privileged() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+sanitize_node_slug() {
+  local raw="${1:-}"
+  local cleaned
+  cleaned="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g' | cut -c1-48)"
+  if [[ -z "${cleaned}" ]]; then
+    cleaned="node-1"
+  fi
+  printf '%s' "${cleaned}"
+}
+
+detect_next_node_slug() {
+  local env_dir="$1"
+  local idx=1
+  while [[ -f "${env_dir}/node-${idx}.env" ]]; do
+    idx=$((idx + 1))
+  done
+  printf 'node-%d' "${idx}"
+}
+
+is_port_in_use() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${port}$"; then
+      return 0
+    fi
+  elif command -v netstat >/dev/null 2>&1; then
+    if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${port}$"; then
+      return 0
+    fi
+  elif command -v node >/dev/null 2>&1; then
+    if node -e "const n=require('net');const s=n.createServer();s.once('error',()=>process.exit(0));s.once('listening',()=>s.close(()=>process.exit(1)));s.listen(${port},'0.0.0.0');" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_available_port() {
+  local port="${1:-1020}"
+  if ! [[ "${port}" =~ ^[0-9]+$ ]] || (( port < 1020 || port > 65535 )); then
+    port=1020
+  fi
+  local attempts=0
+  while is_port_in_use "${port}" && (( attempts < 100 && port < 65535 )); do
+    port=$((port + 1))
+    attempts=$((attempts + 1))
+  done
+  printf '%d' "${port}"
+}
+
 print_banner() {
-  clear || true
+  clear 2>/dev/null || true
   echo -e "${CYAN}"
   cat <<'EOF'
   _____ _                 ____ _                 _
@@ -176,10 +266,10 @@ print_banner() {
    | | | |/ _` |/ _ \ '__| |   | |/ _ \| | | |/ _` |
    | | | | (_| |  __/ |  | |___| | (_) | |_| | (_| |
    |_| |_|\__, |\___|_|   \____|_|\___/ \__,_|\__,_|
-          |___/   Game Server Control Panel & Node Daemon
+          |___/   Game Server Control Panel & Multi-Node Daemon
 EOF
   echo -e "${NC}"
-  echo -e "${GOLD}  All-in-One VPS Auto-Node · Real Docker Engine · Port 1020 · Cloudflared${NC}"
+  echo -e "${GOLD}  Zero-Systemd (PM2 + nohup) · Multi-Node Isolated Daemons · Docker · Cloudflared${NC}"
   echo -e "${DIM}  Install Directory: ${APP_DIR}${NC}"
   echo ""
 }
@@ -197,64 +287,134 @@ detect_public_ip() {
 }
 
 open_ufw_ports() {
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  if command -v ufw >/dev/null 2>&1 && run_privileged ufw status 2>/dev/null | grep -qi "Status: active"; then
     for rule in "$@"; do
       echo -e "${CYAN}[*] UFW active — allowing ${rule}...${NC}"
-      ufw allow "${rule}" || true
+      run_privileged ufw allow "${rule}" || true
     done
   fi
 }
 
+ensure_app_checkout() {
+  if [[ -f "${APP_DIR}/package.json" && -f "${APP_DIR}/server.ts" ]]; then
+    return 0
+  fi
+
+  echo -e "${CYAN}[*] Preparing TigerCloud source in ${APP_DIR}...${NC}"
+  if ! mkdir -p "$(dirname "${APP_DIR}")" 2>/dev/null; then
+    APP_DIR="${HOME}/.tigercloud/app"
+    mkdir -p "$(dirname "${APP_DIR}")"
+  fi
+
+  if [[ -d "${APP_DIR}/.git" ]]; then
+    git -C "${APP_DIR}" pull --ff-only || true
+  else
+    rm -rf "${APP_DIR}"
+    git clone --depth 1 "${REPO_URL}" "${APP_DIR}"
+  fi
+}
+
 install_node20_and_pm2() {
-  echo -e "${CYAN}[*] Installing Node.js 20 LTS, build tools, and PM2...${NC}"
-  apt-get update -y
-  apt-get install -y curl ca-certificates gnupg build-essential python3 git sqlite3 openssh-client
+  echo -e "${CYAN}[*] Checking Node.js 20 LTS and PM2...${NC}"
+  if command -v apt-get >/dev/null 2>&1; then
+    if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      run_privileged apt-get update -y || true
+      run_privileged apt-get install -y curl ca-certificates gnupg build-essential python3 git sqlite3 openssh-client || true
+    fi
+  fi
 
   if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | cut -d. -f1 | tr -d 'v')" -lt 20 ]]; then
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-    apt-get install -y nodejs
+    if command -v apt-get >/dev/null 2>&1; then
+      curl -fsSL https://deb.nodesource.com/setup_20.x | run_privileged bash -
+      run_privileged apt-get install -y nodejs
+    else
+      echo -e "${RED}[ERROR] Node.js 20+ is required. Please install Node.js 20+ first.${NC}"
+      exit 1
+    fi
   fi
 
   if ! command -v pm2 >/dev/null 2>&1; then
-    npm install -g pm2
+    echo -e "${CYAN}[*] Installing PM2 process supervisor...${NC}"
+    run_privileged npm install -g pm2 || npm install -g pm2 || true
   fi
 
-  echo -e "${GREEN}[+] Node $(node -v), npm $(npm -v), PM2 $(pm2 -v) ready.${NC}"
+  local pm2_ver="unavailable (will use nohup fallback)"
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2_ver="$(pm2 -v 2>/dev/null || echo 'installed')"
+  fi
+  echo -e "${GREEN}[+] Node $(node -v), npm $(npm -v), PM2 ${pm2_ver} ready.${NC}"
+}
+
+start_docker_gracefully() {
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo -e "${GREEN}[+] Docker Engine is already running.${NC}"
+    return 0
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    run_privileged systemctl enable --now docker || true
+  else
+    echo -e "${GOLD}[!] systemd not detected (Docker/Codespace/Proot) — starting Docker daemon gracefully...${NC}"
+    if command -v service >/dev/null 2>&1; then
+      run_privileged service docker start >/dev/null 2>&1 || true
+    fi
+    if ! docker info >/dev/null 2>&1 && command -v dockerd >/dev/null 2>&1; then
+      mkdir -p "${RUN_DIR}"
+      nohup run_privileged dockerd >"${RUN_DIR}/dockerd.log" 2>&1 &
+      sleep 2
+    fi
+  fi
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo -e "${GREEN}[+] Docker Engine is active and running.${NC}"
+  else
+    echo -e "${GOLD}[!] Docker socket is not reachable in this container/proot — Daemon will still connect ONLINE and manage host telemetry.${NC}"
+  fi
 }
 
 install_docker_engine() {
   if command -v docker >/dev/null 2>&1; then
-    echo -e "${GREEN}[+] Docker Engine already installed: $(docker --version)${NC}"
-  else
+    echo -e "${GREEN}[+] Docker CLI detected: $(docker --version)${NC}"
+  elif [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
     echo -e "${CYAN}[*] Installing official Docker Engine (get.docker.com)...${NC}"
-    curl -fsSL https://get.docker.com | sh
+    curl -fsSL https://get.docker.com | run_privileged sh || \
+      echo -e "${GOLD}[!] Docker Engine install skipped in restricted container environment.${NC}"
+  else
+    echo -e "${GOLD}[!] Non-root restricted environment detected; skipping Docker Engine installation.${NC}"
   fi
-  systemctl enable --now docker
-  echo -e "${GREEN}[+] Docker Engine is active and running.${NC}"
+  start_docker_gracefully
 }
 
 install_cloudflared() {
   if command -v cloudflared >/dev/null 2>&1; then
     echo -e "${GREEN}[+] cloudflared already installed: $(cloudflared --version | head -n 1)${NC}"
-    return
+    return 0
+  fi
+
+  if ! command -v apt-get >/dev/null 2>&1 || ([[ "${EUID}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1); then
+    echo -e "${GOLD}[!] Skipping system cloudflared package install in non-root/non-apt environment.${NC}"
+    return 0
   fi
 
   echo -e "${CYAN}[*] Installing official Cloudflare Tunnel (cloudflared) package...${NC}"
-  mkdir -p --mode=0755 /usr/share/keyrings
-  curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+  run_privileged mkdir -p --mode=0755 /usr/share/keyrings
+  curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | run_privileged tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null || true
   echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
-    | tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+    | run_privileged tee /etc/apt/sources.list.d/cloudflared.list >/dev/null || true
 
-  if apt-get update -y && apt-get install -y cloudflared; then
+  if run_privileged apt-get update -y && run_privileged apt-get install -y cloudflared; then
     echo -e "${GREEN}[+] cloudflared installed: $(cloudflared --version | head -n 1)${NC}"
   else
     echo -e "${GOLD}[!] APT repo unavailable; installing cloudflared release binary...${NC}"
     local ARCH
     ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}.deb" -o /tmp/cloudflared.deb
-    dpkg -i /tmp/cloudflared.deb || apt-get -f install -y
-    rm -f /tmp/cloudflared.deb
-    echo -e "${GREEN}[+] cloudflared installed: $(cloudflared --version | head -n 1)${NC}"
+    if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}.deb" -o /tmp/cloudflared.deb; then
+      run_privileged dpkg -i /tmp/cloudflared.deb || run_privileged apt-get -f install -y || true
+      rm -f /tmp/cloudflared.deb
+    fi
+    if command -v cloudflared >/dev/null 2>&1; then
+      echo -e "${GREEN}[+] cloudflared installed: $(cloudflared --version | head -n 1)${NC}"
+    fi
   fi
 }
 
@@ -263,11 +423,21 @@ configure_nginx_optional() {
   local ENABLE_SSL="$2"
   local SSL_EMAIL="$3"
 
-  echo -e "${CYAN}[*] Installing & configuring Nginx reverse proxy (HTTP + WebSockets)...${NC}"
-  apt-get install -y nginx
-  systemctl enable --now nginx
+  if ! command -v apt-get >/dev/null 2>&1 || ([[ "${EUID}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1); then
+    echo -e "${GOLD}[!] Skipping Nginx reverse proxy setup in restricted container environment.${NC}"
+    return 0
+  fi
 
-  cat > /etc/nginx/sites-available/tigercloud.conf <<EOF
+  echo -e "${CYAN}[*] Installing & configuring Nginx reverse proxy (HTTP + WebSockets)...${NC}"
+  run_privileged apt-get install -y nginx
+
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    run_privileged systemctl enable --now nginx || true
+  else
+    run_privileged service nginx start >/dev/null 2>&1 || run_privileged nginx || true
+  fi
+
+  run_privileged tee /etc/nginx/sites-available/tigercloud.conf >/dev/null <<EOF
 server {
     listen 80;
     server_name ${PANEL_DOMAIN};
@@ -302,16 +472,108 @@ server {
 }
 EOF
 
-  ln -sf /etc/nginx/sites-available/tigercloud.conf /etc/nginx/sites-enabled/tigercloud.conf
-  rm -f /etc/nginx/sites-enabled/default
-  nginx -t
-  systemctl reload nginx
+  run_privileged ln -sf /etc/nginx/sites-available/tigercloud.conf /etc/nginx/sites-enabled/tigercloud.conf
+  run_privileged rm -f /etc/nginx/sites-enabled/default
+  run_privileged nginx -t
+
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    run_privileged systemctl reload nginx
+  else
+    run_privileged nginx -s reload 2>/dev/null || run_privileged service nginx reload 2>/dev/null || true
+  fi
 
   if [[ "${ENABLE_SSL,,}" == "y" && "${PANEL_DOMAIN}" != "_" ]]; then
     echo -e "${CYAN}[*] Provisioning Let's Encrypt SSL certificate via Certbot...${NC}"
-    apt-get install -y certbot python3-certbot-nginx
-    certbot --nginx -d "${PANEL_DOMAIN}" --non-interactive --agree-tos -m "${SSL_EMAIL:-admin@${PANEL_DOMAIN}}" --redirect || \
+    run_privileged apt-get install -y certbot python3-certbot-nginx
+    run_privileged certbot --nginx -d "${PANEL_DOMAIN}" --non-interactive --agree-tos -m "${SSL_EMAIL:-admin@${PANEL_DOMAIN}}" --redirect || \
       echo -e "${GOLD}[!] Certbot SSL failed (verify DNS A record points to this VPS). Panel remains reachable via HTTP.${NC}"
+  fi
+}
+
+# ==============================================================================
+# Zero-Systemd Process Runner: PM2 (with ecosystem.config.js) + automatic nohup fallback
+# ==============================================================================
+start_managed_service() {
+  local PROC_NAME="$1"
+  local ENV_FILE="$2"
+  shift 2
+  # Remaining args are KEY=VALUE env pairs
+
+  mkdir -p "${RUN_DIR}"
+  local PID_FILE="${RUN_DIR}/${PROC_NAME}.pid"
+  local LOG_FILE="${RUN_DIR}/${PROC_NAME}.log"
+  local TSX_BIN="${APP_DIR}/node_modules/.bin/tsx"
+
+  # Stop any prior nohup fallback process cleanly
+  if [[ -f "${PID_FILE}" ]]; then
+    local OLD_PID
+    OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+      kill "${OLD_PID}" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "${PID_FILE}"
+  fi
+
+  # Primary Supervisor: PM2 (zero systemd needed!)
+  if command -v pm2 >/dev/null 2>&1; then
+    echo -e "${CYAN}[*] Starting ${PROC_NAME} with PM2...${NC}"
+    pm2 delete "${PROC_NAME}" >/dev/null 2>&1 || true
+
+    local PM2_OK=false
+    if [[ -f "${APP_DIR}/ecosystem.config.js" ]]; then
+      if env "$@" pm2 start "${APP_DIR}/ecosystem.config.js" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
+        PM2_OK=true
+      fi
+    fi
+
+    if [[ "${PM2_OK}" != "true" ]]; then
+      if env "$@" pm2 start "${TSX_BIN}" \
+        --name "${PROC_NAME}" \
+        --cwd "${APP_DIR}" \
+        --restart-delay 3000 \
+        -- server.ts >/dev/null 2>&1; then
+        PM2_OK=true
+      fi
+    fi
+
+    if [[ "${PM2_OK}" == "true" ]]; then
+      pm2 save >/dev/null 2>&1 || true
+      echo -e "${GREEN}[+] ${PROC_NAME} is running under PM2 (logs: pm2 logs ${PROC_NAME}).${NC}"
+      return 0
+    fi
+
+    echo -e "${GOLD}[!] PM2 failed in this container environment — switching to nohup background supervisor...${NC}"
+  else
+    echo -e "${GOLD}[!] PM2 unavailable — starting ${PROC_NAME} via nohup background supervisor...${NC}"
+  fi
+
+  # Fallback Supervisor: nohup background process (works in Proot, restricted Docker & Codespaces)
+  (
+    cd "${APP_DIR}"
+    if [[ -n "${ENV_FILE}" && -f "${ENV_FILE}" ]]; then
+      set -a
+      # shellcheck disable=SC1090
+      source "${ENV_FILE}"
+      set +a
+    fi
+    nohup env "$@" "${TSX_BIN}" server.ts >>"${LOG_FILE}" 2>&1 &
+    echo $! > "${PID_FILE}"
+  )
+  sleep 1
+  local NEW_PID
+  NEW_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  echo -e "${GREEN}[+] ${PROC_NAME} started in background (PID: ${NEW_PID:-unknown} · Log: ${LOG_FILE}).${NC}"
+}
+
+resolve_writable_dir() {
+  local preferred="$1"
+  local fallback="$2"
+  if mkdir -p "${preferred}" 2>/dev/null && [[ -w "${preferred}" ]]; then
+    printf '%s' "${preferred}"
+  else
+    mkdir -p "${fallback}"
+    printf '%s' "${fallback}"
   fi
 }
 
@@ -323,6 +585,7 @@ install_all_in_one() {
   install_node20_and_pm2
   install_docker_engine
   install_cloudflared
+  ensure_app_checkout
 
   local VPS_IP
   VPS_IP="$(detect_public_ip)"
@@ -331,11 +594,17 @@ install_all_in_one() {
   DISK_MB="$(df -m / 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)"
   CPU_CORES="$(nproc 2>/dev/null || echo 1)"
 
-  echo -e "${GREEN}[+] Auto-detected VPS Hardware:${NC}"
+  local FINAL_PORT
+  FINAL_PORT="$(find_available_port "${CLI_DAEMON_PORT}")"
+  local NODE_SLUG
+  NODE_SLUG="$(sanitize_node_slug "${CLI_NODE_NAME:-node-1}")"
+
+  echo -e "${GREEN}[+] Auto-detected Host Hardware:${NC}"
   echo -e "    Public IP : ${CYAN}${VPS_IP}${NC}"
   echo -e "    CPU Cores : ${CYAN}${CPU_CORES} vCPU${NC}"
   echo -e "    Total RAM : ${CYAN}${RAM_MB} MB${NC}"
   echo -e "    Total Disk: ${CYAN}${DISK_MB} MB${NC}"
+  echo -e "    Node Port : ${CYAN}${FINAL_PORT}${NC} (${NODE_SLUG})"
 
   local PANEL_DOMAIN="${CLI_DOMAIN}"
   local ENABLE_SSL="n"
@@ -369,25 +638,28 @@ install_all_in_one() {
   npm install
   npm run build
 
-  # Preserve existing JWT_SECRET & NODE_TOKEN if upgrading in-place
   local EXISTING_JWT=""
   local EXISTING_NODE_TOKEN=""
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
     EXISTING_JWT="$(grep '^JWT_SECRET=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
   else
-    EXISTING_JWT="$(openssl rand -hex 32)"
+    EXISTING_JWT="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
   fi
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^NODE_TOKEN=' "${APP_DIR}/.env"; then
     EXISTING_NODE_TOKEN="$(grep '^NODE_TOKEN=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
   fi
 
-  mkdir -p "${APP_DIR}/data" /opt/tigercloud "${VOLUMES_DIR}"
+  local NODES_DIR VOLUMES_DIR
+  NODES_DIR="$(resolve_writable_dir "${NODES_ENV_BASE}" "${APP_DIR}/data/nodes")"
+  VOLUMES_DIR="$(resolve_writable_dir "${VOLUMES_BASE}/${NODE_SLUG}" "${APP_DIR}/data/volumes/${NODE_SLUG}")"
+  mkdir -p "${APP_DIR}/data"
 
   {
     echo "MODE=both"
     echo "NODE_ENV=production"
     echo "PORT=3000"
-    echo "DAEMON_PORT=${CLI_DAEMON_PORT}"
+    echo "NODE_SLUG=\"${NODE_SLUG}\""
+    echo "DAEMON_PORT=${FINAL_PORT}"
     echo "AUTO_LOCAL_NODE=true"
     echo "VPS_IP=\"${VPS_IP}\""
     echo "PRIMARY_NODE_NAME=\"Primary-VPS-Node\""
@@ -402,28 +674,25 @@ install_all_in_one() {
   } > "${APP_DIR}/.env"
   chmod 600 "${APP_DIR}/.env"
 
-  cp "${APP_DIR}/.env" "${DAEMON_ENV_OPT}"
-  chmod 600 "${DAEMON_ENV_OPT}"
+  cp "${APP_DIR}/.env" "${NODES_DIR}/${NODE_SLUG}.env"
+  chmod 600 "${NODES_DIR}/${NODE_SLUG}.env"
 
   if [[ -n "${PANEL_DOMAIN}" ]]; then
     configure_nginx_optional "${NGINX_SERVER_NAME}" "${ENABLE_SSL}" "${SSL_EMAIL}"
   fi
 
-  # Open Panel (3000), Daemon (1020), and default Game Server Port Pool (25565:25600/tcp) in UFW if active
-  open_ufw_ports "3000/tcp" "${CLI_DAEMON_PORT}/tcp" "25565:25600/tcp"
+  open_ufw_ports "3000/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp"
 
-  echo -e "${CYAN}[*] Starting TigerCloud Panel + Primary Local Node Daemon (MODE=both) via PM2...${NC}"
-  pm2 delete tigercloud-panel >/dev/null 2>&1 || true
-  pm2 delete tigercloud-daemon >/dev/null 2>&1 || true
-  MODE=both NODE_ENV=production AUTO_LOCAL_NODE=true VPS_IP="${VPS_IP}" DAEMON_PORT="${CLI_DAEMON_PORT}" \
-    pm2 start "${APP_DIR}/node_modules/.bin/tsx" \
-    --name tigercloud-panel \
-    --cwd "${APP_DIR}" \
-    -- server.ts
-  pm2 save
-  pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
+    "MODE=both" \
+    "NODE_ENV=production" \
+    "AUTO_LOCAL_NODE=true" \
+    "NODE_SLUG=${NODE_SLUG}" \
+    "VPS_IP=${VPS_IP}" \
+    "DAEMON_PORT=${FINAL_PORT}" \
+    "VOLUMES_DIR=${VOLUMES_DIR}"
 
-  echo -e "${CYAN}[*] Waiting for Panel (Port 3000) & Local Node Daemon (Port ${CLI_DAEMON_PORT}) to come ONLINE...${NC}"
+  echo -e "${CYAN}[*] Waiting for Panel (Port 3000) & Local Node Daemon (Port ${FINAL_PORT}) to come ONLINE...${NC}"
   sleep 3
 
   echo ""
@@ -432,10 +701,11 @@ install_all_in_one() {
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}${APP_URL_VAL}${NC} (Direct: http://${VPS_IP}:3000)"
   echo -e "  Node #1     : ${GREEN}Primary-VPS-Node ONLINE${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk)"
-  echo -e "  Daemon Port : ${CYAN}Node Daemon listening on Port ${CLI_DAEMON_PORT} (Ready for subdomain:${CLI_DAEMON_PORT} or Cloudflared Tunnel)${NC}"
-  echo -e "  Game Ports  : ${CYAN}25565-25600${NC} pre-allocated automatically"
+  echo -e "  Daemon Port : ${CYAN}Port ${FINAL_PORT}${NC} (Zero-Systemd PM2/nohup supervised)"
+  echo -e "  Node Config : ${CYAN}${NODES_DIR}/${NODE_SLUG}.env${NC}"
+  echo -e "  Volumes Dir : ${CYAN}${VOLUMES_DIR}${NC}"
   echo -e "  First User  : Register at ${CYAN}${APP_URL_VAL}/register${NC} to claim ${GOLD}OWNER${NC} role."
-  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC}"
+  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC} (or ${DIM}${RUN_DIR}/tigercloud-panel.log${NC})"
   echo ""
 }
 
@@ -446,6 +716,7 @@ install_panel_only() {
 
   install_node20_and_pm2
   install_cloudflared
+  ensure_app_checkout
 
   local VPS_IP
   VPS_IP="$(detect_public_ip)"
@@ -474,7 +745,7 @@ install_panel_only() {
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
     EXISTING_JWT="$(grep '^JWT_SECRET=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
   else
-    EXISTING_JWT="$(openssl rand -hex 32)"
+    EXISTING_JWT="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
   fi
 
   local SCHEME="http"
@@ -497,17 +768,15 @@ DATABASE_PATH="${APP_DIR}/data/tigercloud.sqlite"
 EOF
   chmod 600 "${APP_DIR}/.env"
 
-  configure_nginx_optional "${PANEL_DOMAIN}" "${ENABLE_SSL}" "${SSL_EMAIL}"
+  if [[ "${PANEL_DOMAIN}" != "_" ]]; then
+    configure_nginx_optional "${PANEL_DOMAIN}" "${ENABLE_SSL}" "${SSL_EMAIL}"
+  fi
   open_ufw_ports "3000/tcp" "80/tcp" "443/tcp"
 
-  echo -e "${CYAN}[*] Starting TigerCloud Panel (Panel Only) with PM2 + systemd startup...${NC}"
-  pm2 delete tigercloud-panel >/dev/null 2>&1 || true
-  MODE=panel NODE_ENV=production AUTO_LOCAL_NODE=false pm2 start "${APP_DIR}/node_modules/.bin/tsx" \
-    --name tigercloud-panel \
-    --cwd "${APP_DIR}" \
-    -- server.ts
-  pm2 save
-  pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
+    "MODE=panel" \
+    "NODE_ENV=production" \
+    "AUTO_LOCAL_NODE=false"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
@@ -515,8 +784,8 @@ EOF
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}${APP_URL_VAL}${NC}"
   echo -e "  First User  : Register at ${CYAN}${APP_URL_VAL}/register${NC} to claim ${GOLD}OWNER${NC} role."
-  echo -e "  Add Nodes   : Create a Node in Admin -> Nodes and run Option 2 (--daemon) on your VPS nodes."
-  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC}"
+  echo -e "  Add Nodes   : Create Nodes in Admin -> Nodes and run the 1-line --daemon command."
+  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC} (or ${DIM}${RUN_DIR}/tigercloud-panel.log${NC})"
   echo ""
 }
 
@@ -525,14 +794,15 @@ install_daemon() {
   local INPUT_NODE_TOKEN="${2:-}"
   local INPUT_DAEMON_PORT="${3:-1020}"
   local INPUT_CF_TOKEN="${4:-}"
-
-  echo -e "${BLUE}==============================================================${NC}"
-  echo -e "${CYAN}  OPTION 2: EXTERNAL DAEMON ONLY (MODE=daemon · Port ${INPUT_DAEMON_PORT})${NC}"
-  echo -e "${BLUE}==============================================================${NC}"
+  local INPUT_NODE_NAME="${5:-}"
 
   install_docker_engine
   install_node20_and_pm2
   install_cloudflared
+  ensure_app_checkout
+
+  local NODES_DIR
+  NODES_DIR="$(resolve_writable_dir "${NODES_ENV_BASE}" "${APP_DIR}/data/nodes")"
 
   if [[ -z "${INPUT_PANEL_URL}" ]]; then
     echo ""
@@ -543,15 +813,19 @@ install_daemon() {
     read -rp "$(echo -e "${GOLD}Enter Node Token (tc_node_...): ${NC}")" INPUT_NODE_TOKEN
   fi
 
-  if [[ -z "${INPUT_CF_TOKEN}" && "${CLI_MODE}" != "daemon" ]]; then
+  if [[ -z "${INPUT_NODE_NAME}" ]]; then
+    INPUT_NODE_NAME="$(detect_next_node_slug "${NODES_DIR}")"
+  fi
+  local NODE_SLUG
+  NODE_SLUG="$(sanitize_node_slug "${INPUT_NODE_NAME}")"
+
+  if [[ -z "${INPUT_CF_TOKEN}" && "${CLI_MODE}" != "daemon" && -t 0 ]]; then
     read -rp "$(echo -e "${GOLD}Enter Cloudflared Tunnel Token (optional, press Enter to skip): ${NC}")" INPUT_CF_TOKEN
   fi
 
   INPUT_PANEL_URL="${INPUT_PANEL_URL%/}"
-  INPUT_DAEMON_PORT="${INPUT_DAEMON_PORT:-1020}"
-
   if [[ -z "${INPUT_PANEL_URL}" || -z "${INPUT_NODE_TOKEN}" ]]; then
-    echo -e "${RED}[ERROR] Both Panel URL and Node Token are required.${NC}"
+    echo -e "${RED}[ERROR] Both --panel and --token are required.${NC}"
     exit 1
   fi
 
@@ -560,82 +834,118 @@ install_daemon() {
     exit 1
   fi
 
-  echo -e "${CYAN}[*] Saving DAEMON_PORT=${INPUT_DAEMON_PORT} into ${DAEMON_ENV_OPT} & preparing ${VOLUMES_DIR}...${NC}"
-  mkdir -p /opt/tigercloud /etc/tigercloud "${VOLUMES_DIR}"
+  # Auto-increment Daemon port if requested port is already in use by another Daemon on this machine
+  local REQUESTED_PORT="${INPUT_DAEMON_PORT:-1020}"
+  local FINAL_PORT
+  FINAL_PORT="$(find_available_port "${REQUESTED_PORT}")"
+  if [[ "${FINAL_PORT}" != "${REQUESTED_PORT}" ]]; then
+    echo -e "${GOLD}[!] Port ${REQUESTED_PORT} is already in use — auto-incremented ${NODE_SLUG} to Port ${FINAL_PORT}.${NC}"
+  fi
 
+  local NODE_ENV_FILE="${NODES_DIR}/${NODE_SLUG}.env"
+  local NODE_VOLUMES_DIR
+  NODE_VOLUMES_DIR="$(resolve_writable_dir "${VOLUMES_BASE}/${NODE_SLUG}" "${APP_DIR}/data/volumes/${NODE_SLUG}")"
+  local PM2_PROC_NAME="tigercloud-daemon-${NODE_SLUG}"
+
+  echo -e "${BLUE}==============================================================${NC}"
+  echo -e "${CYAN}  MULTI-NODE DAEMON: ${PM2_PROC_NAME} (Port ${FINAL_PORT})${NC}"
+  echo -e "${BLUE}==============================================================${NC}"
+
+  echo -e "${CYAN}[*] Writing isolated node config to ${NODE_ENV_FILE}...${NC}"
   {
     echo "MODE=daemon"
     echo "NODE_ENV=production"
+    echo "NODE_SLUG=${NODE_SLUG}"
     echo "PANEL_URL=${INPUT_PANEL_URL}"
     echo "NODE_TOKEN=${INPUT_NODE_TOKEN}"
-    echo "DAEMON_PORT=${INPUT_DAEMON_PORT}"
-    echo "VOLUMES_DIR=${VOLUMES_DIR}"
+    echo "DAEMON_PORT=${FINAL_PORT}"
+    echo "VOLUMES_DIR=${NODE_VOLUMES_DIR}"
     echo "DOCKER_SOCKET=/var/run/docker.sock"
     if [[ -n "${INPUT_CF_TOKEN}" ]]; then
       echo "CLOUDFLARED_TOKEN=${INPUT_CF_TOKEN}"
     fi
-  } > "${DAEMON_ENV_OPT}"
-  chmod 600 "${DAEMON_ENV_OPT}"
+  } > "${NODE_ENV_FILE}"
+  chmod 600 "${NODE_ENV_FILE}"
 
-  cp "${DAEMON_ENV_OPT}" "${DAEMON_ENV_LOCAL}"
-  chmod 600 "${DAEMON_ENV_LOCAL}"
-
-  cp "${DAEMON_ENV_OPT}" "${DAEMON_ENV_ETC}"
-  chmod 600 "${DAEMON_ENV_ETC}"
-
-  # Open Daemon port (1020) and game server ports in UFW automatically when UFW firewall is active
-  open_ufw_ports "${INPUT_DAEMON_PORT}/tcp" "25565:25600/tcp"
+  open_ufw_ports "${FINAL_PORT}/tcp" "25565:25600/tcp"
 
   echo -e "${CYAN}[*] Installing Daemon runtime dependencies...${NC}"
   cd "${APP_DIR}"
-  npm install
+  if [[ ! -d "${APP_DIR}/node_modules" ]]; then
+    npm install
+  fi
 
-  echo -e "${CYAN}[*] Starting TigerCloud Daemon via PM2 with systemd auto-restart...${NC}"
-  pm2 delete tigercloud-daemon >/dev/null 2>&1 || true
-  MODE=daemon NODE_ENV=production DAEMON_PORT="${INPUT_DAEMON_PORT}" DAEMON_ENV_FILE="${DAEMON_ENV_OPT}" \
-    pm2 start "${APP_DIR}/node_modules/.bin/tsx" \
-    --name tigercloud-daemon \
-    --cwd "${APP_DIR}" \
-    -- server.ts
-  pm2 save
-  pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+  start_managed_service "${PM2_PROC_NAME}" "${NODE_ENV_FILE}" \
+    "MODE=daemon" \
+    "NODE_ENV=production" \
+    "NODE_SLUG=${NODE_SLUG}" \
+    "PANEL_URL=${INPUT_PANEL_URL}" \
+    "NODE_TOKEN=${INPUT_NODE_TOKEN}" \
+    "DAEMON_PORT=${FINAL_PORT}" \
+    "DAEMON_ENV_FILE=${NODE_ENV_FILE}" \
+    "VOLUMES_DIR=${NODE_VOLUMES_DIR}"
 
-  echo -e "${CYAN}[*] Waiting for Node Daemon handshake with ${INPUT_PANEL_URL}...${NC}"
+  echo -e "${CYAN}[*] Waiting for ${PM2_PROC_NAME} handshake with ${INPUT_PANEL_URL}...${NC}"
   sleep 2
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "${GREEN}  Node Daemon listening on Port ${INPUT_DAEMON_PORT} (Ready for subdomain:${INPUT_DAEMON_PORT} or Cloudflared Tunnel)${NC}"
+  echo -e "${GREEN}  ${PM2_PROC_NAME} listening on Port ${FINAL_PORT} (Self-Healing Auto-Reconnect Active)${NC}"
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}${INPUT_PANEL_URL}${NC}"
-  echo -e "  Env File    : ${CYAN}${DAEMON_ENV_OPT}${NC} (DAEMON_PORT=${INPUT_DAEMON_PORT})"
-  echo -e "  CF Target   : ${GOLD}http://127.0.0.1:${INPUT_DAEMON_PORT}${NC} (map subdomain -> localhost:${INPUT_DAEMON_PORT} in Zero Trust)"
-  echo -e "  Volumes Dir : ${CYAN}${VOLUMES_DIR}${NC}"
-  echo -e "  Cloudflared : ${GREEN}Installed & managed automatically by Daemon${NC}"
-  echo -e "  Health Check: ${CYAN}http://127.0.0.1:${INPUT_DAEMON_PORT}/health${NC}"
+  echo -e "  Node Slug   : ${GOLD}${NODE_SLUG}${NC}"
+  echo -e "  PM2 Process : ${CYAN}${PM2_PROC_NAME}${NC}"
+  echo -e "  Config File : ${CYAN}${NODE_ENV_FILE}${NC}"
+  echo -e "  Volumes Dir : ${CYAN}${NODE_VOLUMES_DIR}${NC}"
+  echo -e "  CF Origin   : ${GOLD}http://127.0.0.1:${FINAL_PORT}${NC}"
+  echo -e "  Health Check: ${CYAN}http://127.0.0.1:${FINAL_PORT}/health${NC}"
   echo -e "  Admin Panel : Node status turns ${GREEN}LIVE / ONLINE${NC} within 3 seconds."
-  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-daemon${NC}"
+  echo -e "  Logs        : ${DIM}pm2 logs ${PM2_PROC_NAME}${NC} (or ${DIM}${RUN_DIR}/${PM2_PROC_NAME}.log${NC})"
   echo ""
 }
 
 install_playit_agent() {
   echo -e "${CYAN}[*] Installing Playit.gg official APT repository & agent...${NC}"
-  apt-get update -y
-  apt-get install -y curl gpg
-  curl -SsL https://playit-cloud.github.io/ppa/key.gpg | gpg --dearmor -o /etc/apt/trusted.gpg.d/playit.gpg
+  run_privileged apt-get update -y
+  run_privileged apt-get install -y curl gpg
+  curl -SsL https://playit-cloud.github.io/ppa/key.gpg | run_privileged gpg --dearmor -o /etc/apt/trusted.gpg.d/playit.gpg
   echo "deb [signed-by=/etc/apt/trusted.gpg.d/playit.gpg] https://playit-cloud.github.io/ppa/data ./" \
-    > /etc/apt/sources.list.d/playit-cloud.list
-  apt-get update -y
-  apt-get install -y playit
-  echo -e "${GREEN}[+] Playit.gg installed: $(command -v playit). You can now launch Playit tunnels from the Network & Tunnels tab.${NC}"
+    | run_privileged tee /etc/apt/sources.list.d/playit-cloud.list >/dev/null
+  run_privileged apt-get update -y
+  run_privileged apt-get install -y playit
+  echo -e "${GREEN}[+] Playit.gg installed: $(command -v playit).${NC}"
 }
 
 show_status() {
   echo -e "${CYAN}[*] PM2 Services Status:${NC}"
-  pm2 list || true
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 list || true
+  else
+    echo "PM2 not installed"
+  fi
+  echo ""
+  echo -e "${CYAN}[*] Background (nohup) Processes:${NC}"
+  if [[ -d "${RUN_DIR}" ]] && ls "${RUN_DIR}"/*.pid >/dev/null 2>&1; then
+    for pf in "${RUN_DIR}"/*.pid; do
+      local pname pid
+      pname="$(basename "${pf}" .pid)"
+      pid="$(cat "${pf}" 2>/dev/null || true)"
+      if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+        echo -e "  ${GREEN}ONLINE${NC}  ${pname} (PID ${pid})"
+      else
+        echo -e "  ${RED}STOPPED${NC} ${pname}"
+      fi
+    done
+  else
+    echo "No background nohup PIDs tracked"
+  fi
   echo ""
   echo -e "${CYAN}[*] Docker Status:${NC}"
-  systemctl is-active docker 2>/dev/null || echo "Docker not installed"
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo "Docker Engine: active ($(docker --version))"
+  else
+    echo "Docker Engine: inactive / not available"
+  fi
   echo ""
   echo -e "${CYAN}[*] Cloudflared Status:${NC}"
   command -v cloudflared >/dev/null 2>&1 && cloudflared --version || echo "cloudflared not installed"
@@ -643,13 +953,12 @@ show_status() {
 }
 
 main_menu() {
-  require_root
   while true; do
     print_banner
-    echo -e "  ${CYAN}1)${NC} Install ${GOLD}Panel + Local Node (All-in-One)${NC}  (Auto-detects VPS IP/RAM/Disk/CPU · Ports 3000 & 1020)"
-    echo -e "  ${CYAN}2)${NC} Install ${GOLD}External Daemon Only${NC}              (Add Extra VPS Node · Port 1020)"
-    echo -e "  ${CYAN}3)${NC} Install ${GOLD}Panel Only${NC}                        (Web Panel without Local Daemon)"
-    echo -e "  ${CYAN}4)${NC} Install ${GOLD}Playit.gg Agent${NC}                   (Optional Zero-Port-Forward Tunnels)"
+    echo -e "  ${CYAN}1)${NC} Install ${GOLD}Panel + Local Node (All-in-One)${NC}  (Auto-detects RAM/Disk/CPU · Ports 3000 & 1020)"
+    echo -e "  ${CYAN}2)${NC} Install ${GOLD}External Daemon Node${NC}             (Add 1 or many isolated Nodes · Port 1020/1021/...)"
+    echo -e "  ${CYAN}3)${NC} Install ${GOLD}Panel Only${NC}                       (Web Panel without Local Daemon)"
+    echo -e "  ${CYAN}4)${NC} Install ${GOLD}Playit.gg Agent${NC}                  (Optional Zero-Port-Forward Tunnels)"
     echo -e "  ${CYAN}5)${NC} Check Service Status"
     echo -e "  ${CYAN}0)${NC} Exit"
     echo ""
@@ -671,19 +980,15 @@ parse_args "$@"
 
 case "${CLI_MODE}" in
   all)
-    require_root
     install_all_in_one
     ;;
   panel-only)
-    require_root
     install_panel_only
     ;;
   daemon)
-    require_root
-    install_daemon "${CLI_PANEL_URL}" "${CLI_NODE_TOKEN}" "${CLI_DAEMON_PORT}" "${CLI_CF_TOKEN}"
+    install_daemon "${CLI_PANEL_URL}" "${CLI_NODE_TOKEN}" "${CLI_DAEMON_PORT}" "${CLI_CF_TOKEN}" "${CLI_NODE_NAME}"
     ;;
   playit)
-    require_root
     install_playit_agent
     ;;
   status)

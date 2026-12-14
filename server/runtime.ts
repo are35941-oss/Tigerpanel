@@ -26,7 +26,15 @@ import {
   setPanelSetting,
 } from './db';
 import { DaemonAgentHandle, startDaemonAgent } from './daemon';
-import { DEFAULT_DAEMON_PORT, hashApiKey, hasServerPermission, safeTokenEqual, validateFqdn } from './security';
+import {
+  DEFAULT_DAEMON_PORT,
+  findNextAvailableDaemonPort,
+  hashApiKey,
+  hasServerPermission,
+  safeTokenEqual,
+  validateDaemonPort,
+  validateFqdn,
+} from './security';
 import { getHostHardwareSpecs, upsertEnvFileVars } from './systemSpecs';
 
 export interface ConsoleLogEntry {
@@ -120,8 +128,7 @@ export class ServerRuntimeManager {
   public dockerAvailable = false;
   public dockerInfoText = 'Local Docker socket not detected — connect a VPS Node Daemon via setup.sh (Option 2).';
   public panelCloudflared = new CloudflaredManager('Panel');
-  private localDaemonHandle: DaemonAgentHandle | null = null;
-  private localDaemonNodeId: number | null = null;
+  private localDaemonHandles = new Map<number, DaemonAgentHandle>();
   private panelListenPort = 3000;
 
   constructor(jwtSecret: string) {
@@ -138,8 +145,17 @@ export class ServerRuntimeManager {
     this.panelListenPort = port;
   }
 
+  public isLocalDaemonActive(nodeId: number): boolean {
+    return this.localDaemonHandles.has(nodeId);
+  }
+
+  public getLocalDaemonNodeIds(): number[] {
+    return Array.from(this.localDaemonHandles.keys());
+  }
+
   public getLocalDaemonNodeId(): number | null {
-    return this.localDaemonNodeId;
+    const first = this.localDaemonHandles.keys().next();
+    return first.done ? null : first.value;
   }
 
   public ensureAutoLocalNode(mode = 'panel'): DbNode | null {
@@ -162,10 +178,7 @@ export class ServerRuntimeManager {
     const fqdn = validateFqdn(rawVpsIp) ? rawVpsIp : '127.0.0.1';
     const nodeName = String(process.env.PRIMARY_NODE_NAME ?? '').trim() || 'Primary-VPS-Node';
     const parsedDaemonPort = Number(process.env.DAEMON_PORT || DEFAULT_DAEMON_PORT);
-    const daemonPort =
-      Number.isInteger(parsedDaemonPort) && (parsedDaemonPort === 1020 || (parsedDaemonPort >= 1024 && parsedDaemonPort <= 65535))
-        ? parsedDaemonPort
-        : DEFAULT_DAEMON_PORT;
+    const daemonPort = validateDaemonPort(parsedDaemonPort) ? parsedDaemonPort : DEFAULT_DAEMON_PORT;
 
     // If AUTO_LOCAL_NODE=true / MODE=both and a primary node already exists, sync its hardware specs & reuse it
     if (existingCount > 0) {
@@ -241,6 +254,7 @@ export class ServerRuntimeManager {
     if (shouldWriteLocal) {
       upsertEnvFileVars(localEnvPath, {
         NODE_TOKEN: nodeToken,
+        NODE_SLUG: 'node-1',
         DAEMON_PORT: String(daemonPort),
         VPS_IP: vpsIp,
       });
@@ -248,10 +262,17 @@ export class ServerRuntimeManager {
     if (fs.existsSync('/opt/tigercloud')) {
       upsertEnvFileVars('/opt/tigercloud/.env', {
         NODE_TOKEN: nodeToken,
+        NODE_SLUG: 'node-1',
         DAEMON_PORT: String(daemonPort),
         VPS_IP: vpsIp,
       });
     }
+  }
+
+  private persistLocalDaemonNodeIds() {
+    const ids = this.getLocalDaemonNodeIds();
+    setPanelSetting('local_daemon_node_ids', ids.join(','));
+    setPanelSetting('local_daemon_node_id', ids.length > 0 ? String(ids[0]) : '');
   }
 
   public async bootstrapLocalNodeOnStartup(mode = 'panel') {
@@ -261,49 +282,75 @@ export class ServerRuntimeManager {
 
     if (autoNode && (shouldConnectAuto || autoFlag !== 'false')) {
       await this.startLocalDaemonForNode(autoNode.id);
-      return;
     }
 
     await this.autoStartSavedLocalDaemon();
   }
 
   public async autoStartSavedLocalDaemon() {
-    const saved = Number(getPanelSetting('local_daemon_node_id'));
-    if (!Number.isInteger(saved) || saved <= 0) return;
-    const node = db.prepare('SELECT id FROM nodes WHERE id = ?').get(saved) as { id: number } | undefined;
-    if (!node) {
-      setPanelSetting('local_daemon_node_id', '');
-      return;
+    const rawList = getPanelSetting('local_daemon_node_ids');
+    const legacySingle = getPanelSetting('local_daemon_node_id');
+    const parsedIds = Array.from(
+      new Set(
+        `${rawList},${legacySingle}`
+          .split(',')
+          .map((v) => Number(v.trim()))
+          .filter((n) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (parsedIds.length === 0) return;
+
+    const validIds: number[] = [];
+    for (const id of parsedIds) {
+      const node = db.prepare('SELECT id FROM nodes WHERE id = ?').get(id) as { id: number } | undefined;
+      if (!node) continue;
+      validIds.push(node.id);
+      if (!this.localDaemonHandles.has(node.id)) {
+        await this.startLocalDaemonForNode(node.id);
+      }
     }
-    await this.startLocalDaemonForNode(node.id);
+    if (validIds.length !== parsedIds.length) {
+      this.persistLocalDaemonNodeIds();
+    }
   }
 
   public async startLocalDaemonForNode(
     nodeId: number
-  ): Promise<{ ok: boolean; error?: string; daemonPort?: number }> {
+  ): Promise<{ ok: boolean; error?: string; daemonPort?: number; nodeSlug?: string }> {
     const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as DbNode | undefined;
     if (!node) {
       return { ok: false, error: 'Node not found.' };
     }
 
-    if (this.localDaemonHandle) {
-      await this.localDaemonHandle.stop().catch(() => {});
-      this.localDaemonHandle = null;
-      this.localDaemonNodeId = null;
+    const existingHandle = this.localDaemonHandles.get(node.id);
+    if (existingHandle) {
+      await existingHandle.stop().catch(() => {});
+      this.localDaemonHandles.delete(node.id);
     }
 
-    const daemonPort = Number(node.daemon_port) || DEFAULT_DAEMON_PORT;
+    const usedActivePorts = Array.from(this.localDaemonHandles.values()).map((h) => h.port);
+    const preferredPort = Number(node.daemon_port) || DEFAULT_DAEMON_PORT;
+    const daemonPort = usedActivePorts.includes(preferredPort)
+      ? findNextAvailableDaemonPort(usedActivePorts, preferredPort)
+      : preferredPort;
+    const nodeSlug = `node-${node.id}`;
+    const volumesDir = path.resolve(process.cwd(), 'data', 'volumes', nodeSlug);
+
     try {
       const handle = await startDaemonAgent({
         panelUrl: `http://127.0.0.1:${this.panelListenPort}`,
         nodeToken: node.daemon_token,
+        nodeSlug,
         daemonPort,
+        volumesDir,
         cloudflaredToken: String(node.cloudflared_token ?? '').trim(),
       });
-      this.localDaemonHandle = handle;
-      this.localDaemonNodeId = node.id;
-      setPanelSetting('local_daemon_node_id', String(node.id));
-      return { ok: true, daemonPort: handle.port };
+      this.localDaemonHandles.set(node.id, handle);
+      if (handle.port !== node.daemon_port) {
+        db.prepare('UPDATE nodes SET daemon_port = ? WHERE id = ?').run(handle.port, node.id);
+      }
+      this.persistLocalDaemonNodeIds();
+      return { ok: true, daemonPort: handle.port, nodeSlug: handle.nodeSlug };
     } catch (err: unknown) {
       return {
         ok: false,
@@ -312,24 +359,29 @@ export class ServerRuntimeManager {
     }
   }
 
-  public async stopLocalDaemon(): Promise<void> {
-    if (this.localDaemonHandle) {
-      await this.localDaemonHandle.stop().catch(() => {});
-      this.localDaemonHandle = null;
-    }
-    if (this.localDaemonNodeId) {
-      const conn = this.connectedDaemons.get(this.localDaemonNodeId);
+  public async stopLocalDaemon(nodeId?: number): Promise<void> {
+    const targetIds =
+      typeof nodeId === 'number' && Number.isInteger(nodeId)
+        ? [nodeId]
+        : Array.from(this.localDaemonHandles.keys());
+
+    for (const id of targetIds) {
+      const handle = this.localDaemonHandles.get(id);
+      if (handle) {
+        await handle.stop().catch(() => {});
+        this.localDaemonHandles.delete(id);
+      }
+      const conn = this.connectedDaemons.get(id);
       if (conn) {
         try {
           conn.socket.close();
         } catch {
           // ignore
         }
-        this.connectedDaemons.delete(this.localDaemonNodeId);
+        this.connectedDaemons.delete(id);
       }
     }
-    this.localDaemonNodeId = null;
-    setPanelSetting('local_daemon_node_id', '');
+    this.persistLocalDaemonNodeIds();
   }
 
   private async probeDockerDaemon() {
@@ -667,10 +719,12 @@ export class ServerRuntimeManager {
             this.connectedDaemons.delete(ws.nodeId);
             console.log(`[TigerCloud Panel] Node Daemon disconnected: ${active.nodeName} (Node #${ws.nodeId})`);
             // Mark servers hosted on that disconnected node as offline
-            const nodeServers = db.prepare('SELECT id FROM servers WHERE node_id = ?').all(ws.nodeId) as Array<{ id: number }>;
-            for (const s of nodeServers) {
-              this.setStatus(s.id, 'offline');
-              this.appendLog(s.id, 'warn', `[TigerCloud Panel] Lost connection to Node "${active.nodeName}" Daemon.`);
+            if (db.open) {
+              const nodeServers = db.prepare('SELECT id FROM servers WHERE node_id = ?').all(ws.nodeId) as Array<{ id: number }>;
+              for (const s of nodeServers) {
+                this.setStatus(s.id, 'offline');
+                this.appendLog(s.id, 'warn', `[TigerCloud Panel] Lost connection to Node "${active.nodeName}" Daemon.`);
+              }
             }
           }
         }
@@ -1416,15 +1470,32 @@ export class ServerRuntimeManager {
     if (this.telemetryInterval) clearInterval(this.telemetryInterval);
     if (this.scheduleInterval) clearInterval(this.scheduleInterval);
     this.panelCloudflared.stop();
-    if (this.localDaemonHandle) {
-      this.localDaemonHandle.stop().catch(() => {});
-      this.localDaemonHandle = null;
-      this.localDaemonNodeId = null;
+    for (const handle of this.localDaemonHandles.values()) {
+      handle.stop().catch(() => {});
     }
+    this.localDaemonHandles.clear();
     for (const state of this.states.values()) {
       this.clearTimers(state);
     }
-    this.consoleWss?.close();
-    this.daemonWss?.close();
+    if (this.consoleWss) {
+      for (const client of this.consoleWss.clients) {
+        try {
+          client.close(1012, 'Panel restarting');
+        } catch {
+          // ignore
+        }
+      }
+      this.consoleWss.close();
+    }
+    if (this.daemonWss) {
+      for (const client of this.daemonWss.clients) {
+        try {
+          client.close(1012, 'Panel restarting');
+        } catch {
+          // ignore
+        }
+      }
+      this.daemonWss.close();
+    }
   }
 }
