@@ -54,6 +54,7 @@ CLI_DAEMON_PORT="1020"
 CLI_PORT_EXPLICIT="false"
 CLI_NODE_NAME=""
 CLI_DOMAIN=""
+DEPS_BOOTSTRAPPED="false"
 
 print_usage() {
   cat <<'EOF'
@@ -314,19 +315,53 @@ ensure_app_checkout() {
   fi
 }
 
-install_node20_and_pm2() {
-  echo -e "${CYAN}[*] Checking Node.js 20 LTS and PM2...${NC}"
+bootstrap_dependencies() {
+  if [[ "${DEPS_BOOTSTRAPPED}" == "true" ]]; then
+    return 0
+  fi
+
+  echo -e "${BLUE}==============================================================${NC}"
+  echo -e "${CYAN}  STEP 0: INSTALLING & UPDATING ALL SYSTEM DEPENDENCIES${NC}"
+  echo -e "${BLUE}==============================================================${NC}"
+
+  export DEBIAN_FRONTEND=noninteractive
+
   if command -v apt-get >/dev/null 2>&1; then
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      echo -e "${CYAN}[*] Updating APT package lists and upgrading system packages...${NC}"
       run_privileged apt-get update -y || true
-      run_privileged apt-get install -y curl ca-certificates gnupg build-essential python3 git sqlite3 openssh-client || true
+      run_privileged apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || true
+      echo -e "${CYAN}[*] Installing & updating core system dependencies...${NC}"
+      run_privileged apt-get install -y \
+        curl wget ca-certificates gnupg build-essential python3 git sqlite3 \
+        tar gzip unzip openssl openssh-client iproute2 procps || true
+    else
+      echo -e "${GOLD}[!] Non-root environment without sudo — skipping system APT updates.${NC}"
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      echo -e "${CYAN}[*] Updating DNF packages and installing dependencies...${NC}"
+      run_privileged dnf update -y || true
+      run_privileged dnf install -y curl wget ca-certificates gcc-c++ make python3 git sqlite tar gzip unzip openssl openssh-clients iproute procps-ng || true
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      echo -e "${CYAN}[*] Updating Alpine APK packages and installing dependencies...${NC}"
+      run_privileged apk update && run_privileged apk upgrade || true
+      run_privileged apk add --no-cache bash curl wget ca-certificates build-base python3 git sqlite tar gzip unzip openssl openssh-client iproute2 procps || true
     fi
   fi
 
+  echo -e "${CYAN}[*] Checking & updating Node.js 20 LTS and PM2...${NC}"
   if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | cut -d. -f1 | tr -d 'v')" -lt 20 ]]; then
     if command -v apt-get >/dev/null 2>&1; then
       curl -fsSL https://deb.nodesource.com/setup_20.x | run_privileged bash -
       run_privileged apt-get install -y nodejs
+    elif command -v dnf >/dev/null 2>&1; then
+      curl -fsSL https://rpm.nodesource.com/setup_20.x | run_privileged bash -
+      run_privileged dnf install -y nodejs
+    elif command -v apk >/dev/null 2>&1; then
+      run_privileged apk add --no-cache nodejs npm
     else
       echo -e "${RED}[ERROR] Node.js 20+ is required. Please install Node.js 20+ first.${NC}"
       exit 1
@@ -335,14 +370,24 @@ install_node20_and_pm2() {
 
   if ! command -v pm2 >/dev/null 2>&1; then
     echo -e "${CYAN}[*] Installing PM2 process supervisor...${NC}"
-    run_privileged npm install -g pm2 || npm install -g pm2 || true
+    run_privileged npm install -g pm2@latest || npm install -g pm2@latest || true
+  else
+    echo -e "${CYAN}[*] Updating PM2 process supervisor...${NC}"
+    run_privileged npm install -g pm2@latest >/dev/null 2>&1 || npm install -g pm2@latest >/dev/null 2>&1 || true
   fi
 
   local pm2_ver="unavailable (will use nohup fallback)"
   if command -v pm2 >/dev/null 2>&1; then
     pm2_ver="$(pm2 -v 2>/dev/null || echo 'installed')"
   fi
-  echo -e "${GREEN}[+] Node $(node -v), npm $(npm -v), PM2 ${pm2_ver} ready.${NC}"
+
+  DEPS_BOOTSTRAPPED="true"
+  echo -e "${GREEN}[+] Dependencies ready: Node $(node -v), npm $(npm -v), git $(git --version 2>/dev/null | awk '{print $3}' || echo 'ok'), PM2 ${pm2_ver}.${NC}"
+  echo ""
+}
+
+install_node20_and_pm2() {
+  bootstrap_dependencies
 }
 
 start_docker_gracefully() {
@@ -987,6 +1032,11 @@ main_menu() {
 }
 
 parse_args "$@"
+
+# Always install/update required dependencies first before running any install mode or menu
+if [[ "${CLI_MODE}" != "status" ]]; then
+  bootstrap_dependencies
+fi
 
 case "${CLI_MODE}" in
   all)
