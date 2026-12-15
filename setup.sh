@@ -370,10 +370,10 @@ bootstrap_dependencies() {
 
   if ! command -v pm2 >/dev/null 2>&1; then
     echo -e "${CYAN}[*] Installing PM2 process supervisor...${NC}"
-    run_privileged npm install -g pm2@latest || npm install -g pm2@latest || true
+    run_privileged npm install --legacy-peer-deps -g pm2@latest || npm install --legacy-peer-deps -g pm2@latest || true
   else
     echo -e "${CYAN}[*] Updating PM2 process supervisor...${NC}"
-    run_privileged npm install -g pm2@latest >/dev/null 2>&1 || npm install -g pm2@latest >/dev/null 2>&1 || true
+    run_privileged npm install --legacy-peer-deps -g pm2@latest >/dev/null 2>&1 || npm install --legacy-peer-deps -g pm2@latest >/dev/null 2>&1 || true
   fi
 
   local pm2_ver="unavailable (will use nohup fallback)"
@@ -682,7 +682,7 @@ install_all_in_one() {
 
   echo -e "${CYAN}[*] Installing dependencies & building TigerCloud Panel frontend...${NC}"
   cd "${APP_DIR}"
-  npm install
+  npm install --legacy-peer-deps
   npm run build
 
   local EXISTING_JWT=""
@@ -787,7 +787,7 @@ install_panel_only() {
 
   echo -e "${CYAN}[*] Installing Panel dependencies & building production frontend...${NC}"
   cd "${APP_DIR}"
-  npm install
+  npm install --legacy-peer-deps
   npm run build
 
   local EXISTING_JWT=""
@@ -919,7 +919,7 @@ install_daemon() {
   echo -e "${CYAN}[*] Installing Daemon runtime dependencies...${NC}"
   cd "${APP_DIR}"
   if [[ ! -d "${APP_DIR}/node_modules" ]]; then
-    npm install
+    npm install --legacy-peer-deps
   fi
 
   local SERVICE_ENV_ARGS=(
