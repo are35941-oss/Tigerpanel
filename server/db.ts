@@ -236,18 +236,31 @@ const dbFilePath = process.env.DATABASE_PATH
 ensureDir(path.dirname(dbFilePath));
 
 export const db = new Database(dbFilePath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+try {
+  db.pragma('journal_mode = WAL');
+} catch (err) {
+  console.warn('[TigerCloud DB] WAL pragma warning (continuing with default journal mode):', err);
+}
+try {
+  db.pragma('foreign_keys = ON');
+} catch (err) {
+  console.warn('[TigerCloud DB] foreign_keys pragma warning:', err);
+}
 
 // Helper for safe additive column migrations on existing SQLite DBs
 function ensureColumn(table: string, column: string, definition: string) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  } catch (err) {
+    console.warn(`[TigerCloud DB] Column migration skipped (${table}.${column}):`, err);
   }
 }
 
-db.exec(`
+try {
+  db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -517,6 +530,9 @@ db.exec(`
     FOREIGN KEY (mount_id) REFERENCES mounts(id) ON DELETE CASCADE
   );
 `);
+} catch (err) {
+  console.error('[TigerCloud DB] Schema initialization warning:', err);
+}
 
 // Ensure additive columns for existing SQLite databases created before v2.2
 ensureColumn('nodes', 'last_heartbeat_at', 'TEXT');
@@ -545,18 +561,27 @@ ensureColumn('eggs', 'log_config_json', "TEXT NOT NULL DEFAULT '{}'");
 ensureColumn('server_databases', 'database_host_id', 'INTEGER');
 
 export function getPanelSetting(key: string): string {
-  const row = db.prepare('SELECT value FROM panel_settings WHERE key = ?').get(key) as
-    | { value: string }
-    | undefined;
-  return row?.value ?? '';
+  try {
+    const row = db.prepare('SELECT value FROM panel_settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value ?? '';
+  } catch (err) {
+    console.warn(`[TigerCloud DB] Failed to read setting "${key}":`, err);
+    return '';
+  }
 }
 
 export function setPanelSetting(key: string, value: string): void {
-  db.prepare(
-    `INSERT INTO panel_settings (key, value, updated_at)
-     VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(key, value);
+  try {
+    db.prepare(
+      `INSERT INTO panel_settings (key, value, updated_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    ).run(key, value);
+  } catch (err) {
+    console.warn(`[TigerCloud DB] Failed to persist setting "${key}":`, err);
+  }
 }
 
 // ============================================================================
@@ -564,6 +589,7 @@ export function setPanelSetting(key: string, value: string): void {
 // Users, Nodes, Locations, and Servers start 100% empty on fresh installs.
 // ============================================================================
 
+try {
 const nestCount = (db.prepare('SELECT COUNT(*) as c FROM nests').get() as { c: number }).c;
 if (nestCount === 0) {
   const insNest = db.prepare('INSERT INTO nests (name, description, author) VALUES (?, ?, ?)');
@@ -826,6 +852,9 @@ if (nestCount === 0) {
       64738, 256, 50, 2048
     );
   }
+}
+} catch (err) {
+  console.warn('[TigerCloud DB] Default nest/egg seed warning:', err);
 }
 
 export function getEggBySlugOrId(eggKey: string | number): DbEgg | undefined {

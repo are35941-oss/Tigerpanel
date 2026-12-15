@@ -361,15 +361,15 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
     }
   };
 
-  // Connect outbound WebSocket to Panel (/ws/daemon) with self-healing exponential backoff (starts at 3s)
+  // Connect outbound WebSocket to Panel (/ws/daemon) with automatic 3-second reconnect
   const wsUrl = config.panelUrl.replace(/^http/i, 'ws') + '/ws/daemon';
 
   const scheduleReconnect = (reason: string) => {
     if (stopped || reconnectTimer) return;
-    const delayMs = Math.min(30_000, Math.round(3000 * Math.pow(1.5, reconnectAttempt)));
+    const delayMs = 3000;
     reconnectAttempt += 1;
     console.warn(
-      `[TigerCloud Daemon:${config.nodeSlug}] ${reason}. Auto-reconnecting in ${(delayMs / 1000).toFixed(1)}s (attempt #${reconnectAttempt})...`
+      `[TigerCloud Daemon:${config.nodeSlug}] ${reason}. Auto-reconnecting in 3s (attempt #${reconnectAttempt})...`
     );
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;

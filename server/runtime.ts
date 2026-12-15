@@ -160,92 +160,112 @@ export class ServerRuntimeManager {
 
   public ensureAutoLocalNode(mode = 'panel'): DbNode | null {
     const autoFlag = String(process.env.AUTO_LOCAL_NODE ?? '').trim().toLowerCase();
-    const explicitlyDisabled = autoFlag === 'false' || autoFlag === '0';
     const explicitlyEnabled = autoFlag === 'true' || autoFlag === '1' || mode === 'both';
 
-    const existingCount = (db.prepare('SELECT COUNT(*) AS c FROM nodes').get() as { c: number }).c;
-    if (existingCount > 0 && !explicitlyEnabled) {
-      return null;
-    }
-    if (existingCount === 0 && explicitlyDisabled) {
+    // Fresh Panel-only installs start cleanly with 0 Nodes and 0 Servers unless All-in-One (MODE=both / AUTO_LOCAL_NODE=true) is requested.
+    if (!explicitlyEnabled) {
       return null;
     }
 
-    const specs = getHostHardwareSpecs();
-    const totalRamMb = Math.max(512, specs.memTotalMb || 2048);
-    const totalDiskMb = Math.max(1024, specs.diskTotalMb || 20480);
-    const rawVpsIp = String(process.env.VPS_IP ?? '').trim().toLowerCase();
-    const fqdn = validateFqdn(rawVpsIp) ? rawVpsIp : '127.0.0.1';
-    const nodeName = String(process.env.PRIMARY_NODE_NAME ?? '').trim() || 'Primary-VPS-Node';
-    const parsedDaemonPort = Number(process.env.DAEMON_PORT || DEFAULT_DAEMON_PORT);
-    const daemonPort = validateDaemonPort(parsedDaemonPort) ? parsedDaemonPort : DEFAULT_DAEMON_PORT;
-
-    // If AUTO_LOCAL_NODE=true / MODE=both and a primary node already exists, sync its hardware specs & reuse it
-    if (existingCount > 0) {
-      const savedLocalId = Number(getPanelSetting('local_daemon_node_id'));
+    try {
+      const existingCount = (db.prepare('SELECT COUNT(*) AS c FROM nodes').get() as { c: number }).c;
+      const specs = getHostHardwareSpecs();
+      const totalRamMb = Math.max(512, specs.memTotalMb || 2048);
+      const totalDiskMb = Math.max(1024, specs.diskTotalMb || 20480);
+      const rawVpsIp = String(process.env.VPS_IP ?? '').trim().toLowerCase();
+      const fqdn = validateFqdn(rawVpsIp) ? rawVpsIp : '127.0.0.1';
+      const nodeName = String(process.env.PRIMARY_NODE_NAME ?? '').trim() || 'Primary-VPS-Node';
+      const parsedDaemonPort = Number(process.env.DAEMON_PORT || DEFAULT_DAEMON_PORT);
+      const daemonPort = validateDaemonPort(parsedDaemonPort) ? parsedDaemonPort : DEFAULT_DAEMON_PORT;
       const envToken = String(process.env.NODE_TOKEN ?? '').trim();
-      let existingNode: DbNode | undefined;
-      if (Number.isInteger(savedLocalId) && savedLocalId > 0) {
-        existingNode = db.prepare('SELECT * FROM nodes WHERE id = ?').get(savedLocalId) as DbNode | undefined;
+      const validEnvToken = /^tc_node_[a-f0-9]{16,128}$/i.test(envToken) ? envToken : '';
+      const externalDaemon =
+        String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim().toLowerCase() === 'true' ||
+        String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim() === '1';
+
+      // If AUTO_LOCAL_NODE=true / MODE=both and a primary node already exists, sync its hardware specs & reuse it
+      if (existingCount > 0) {
+        const savedLocalId = Number(getPanelSetting('local_daemon_node_id'));
+        let existingNode: DbNode | undefined;
+        if (Number.isInteger(savedLocalId) && savedLocalId > 0) {
+          existingNode = db.prepare('SELECT * FROM nodes WHERE id = ?').get(savedLocalId) as DbNode | undefined;
+        }
+        if (!existingNode && validEnvToken) {
+          const allNodes = db.prepare('SELECT * FROM nodes').all() as DbNode[];
+          existingNode = allNodes.find((n) => safeTokenEqual(n.daemon_token, validEnvToken));
+        }
+        if (!existingNode) {
+          existingNode = db
+            .prepare('SELECT * FROM nodes WHERE name = ? OR fqdn = ? ORDER BY id ASC LIMIT 1')
+            .get(nodeName, fqdn) as DbNode | undefined;
+        }
+        if (!existingNode) {
+          existingNode = db.prepare('SELECT * FROM nodes ORDER BY id ASC LIMIT 1').get() as DbNode | undefined;
+        }
+        if (existingNode) {
+          if (validEnvToken && !safeTokenEqual(existingNode.daemon_token, validEnvToken)) {
+            db.prepare('UPDATE nodes SET memory_mb = ?, disk_mb = ?, daemon_port = ?, daemon_token = ? WHERE id = ?').run(
+              totalRamMb,
+              totalDiskMb,
+              daemonPort,
+              validEnvToken,
+              existingNode.id
+            );
+          } else {
+            db.prepare('UPDATE nodes SET memory_mb = ?, disk_mb = ?, daemon_port = ? WHERE id = ?').run(
+              totalRamMb,
+              totalDiskMb,
+              daemonPort,
+              existingNode.id
+            );
+          }
+          const refreshed = db.prepare('SELECT * FROM nodes WHERE id = ?').get(existingNode.id) as DbNode;
+          if (!externalDaemon) {
+            this.persistLocalNodeEnv(refreshed.daemon_token, daemonPort, fqdn, explicitlyEnabled);
+          }
+          return refreshed;
+        }
       }
-      if (!existingNode && envToken) {
-        const allNodes = db.prepare('SELECT * FROM nodes').all() as DbNode[];
-        existingNode = allNodes.find((n) => safeTokenEqual(n.daemon_token, envToken));
+
+      const token = validEnvToken || generateDaemonToken();
+      const description = `Auto-detected VPS Node (${specs.cpuCount} vCPU · ${totalRamMb} MB RAM · ${totalDiskMb} MB Disk · ${specs.hostname})`;
+      const insertInfo = db
+        .prepare(
+          `INSERT INTO nodes (
+            name, location_id, location, fqdn, subdomain, cloudflared_token, scheme,
+            memory_mb, memory_overallocate, disk_mb, disk_overallocate,
+            daemon_port, sftp_port, daemon_token, description
+          ) VALUES (?, NULL, ?, ?, '', '', 'http', ?, 0, ?, 0, ?, 2022, ?, ?)`
+        )
+        .run(nodeName, 'Primary VPS', fqdn, totalRamMb, totalDiskMb, daemonPort, token, description);
+
+      const nodeId = Number(insertInfo.lastInsertRowid);
+
+      // Pre-populate default game server port pool (25565-25600)
+      const allocStmt = db.prepare(
+        'INSERT OR IGNORE INTO node_allocations (node_id, ip, port, alias) VALUES (?, ?, ?, ?)'
+      );
+      const seedPorts = db.transaction(() => {
+        for (let port = 25565; port <= 25600; port += 1) {
+          allocStmt.run(nodeId, fqdn, port, fqdn);
+        }
+      });
+      seedPorts();
+
+      if (!externalDaemon) {
+        setPanelSetting('local_daemon_node_id', String(nodeId));
+        this.persistLocalNodeEnv(token, daemonPort, fqdn, explicitlyEnabled);
       }
-      if (!existingNode) {
-        existingNode = db
-          .prepare('SELECT * FROM nodes WHERE name = ? OR fqdn = ? ORDER BY id ASC LIMIT 1')
-          .get(nodeName, fqdn) as DbNode | undefined;
-      }
-      if (!existingNode) {
-        existingNode = db.prepare('SELECT * FROM nodes ORDER BY id ASC LIMIT 1').get() as DbNode | undefined;
-      }
-      if (existingNode) {
-        db.prepare('UPDATE nodes SET memory_mb = ?, disk_mb = ?, daemon_port = ? WHERE id = ?').run(
-          totalRamMb,
-          totalDiskMb,
-          daemonPort,
-          existingNode.id
-        );
-        const refreshed = db.prepare('SELECT * FROM nodes WHERE id = ?').get(existingNode.id) as DbNode;
-        this.persistLocalNodeEnv(refreshed.daemon_token, daemonPort, fqdn, explicitlyEnabled);
-        return refreshed;
-      }
+
+      const created = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as DbNode;
+      console.log(
+        `[TigerCloud Panel] Auto-created Primary Local Node "${created.name}" (#${created.id}, ${fqdn}:${daemonPort}, ${specs.cpuCount} vCPU, ${totalRamMb} MB RAM, ${totalDiskMb} MB Disk, Ports 25565-25600).`
+      );
+      return created;
+    } catch (err) {
+      console.warn('[TigerCloud Panel] Local node auto-create warning:', err);
+      return null;
     }
-
-    const token = generateDaemonToken();
-    const description = `Auto-detected VPS Node (${specs.cpuCount} vCPU · ${totalRamMb} MB RAM · ${totalDiskMb} MB Disk · ${specs.hostname})`;
-    const insertInfo = db
-      .prepare(
-        `INSERT INTO nodes (
-          name, location_id, location, fqdn, subdomain, cloudflared_token, scheme,
-          memory_mb, memory_overallocate, disk_mb, disk_overallocate,
-          daemon_port, sftp_port, daemon_token, description
-        ) VALUES (?, NULL, ?, ?, '', '', 'http', ?, 0, ?, 0, ?, 2022, ?, ?)`
-      )
-      .run(nodeName, 'Primary VPS', fqdn, totalRamMb, totalDiskMb, daemonPort, token, description);
-
-    const nodeId = Number(insertInfo.lastInsertRowid);
-
-    // Pre-populate default game server port pool (25565-25600)
-    const allocStmt = db.prepare(
-      'INSERT OR IGNORE INTO node_allocations (node_id, ip, port, alias) VALUES (?, ?, ?, ?)'
-    );
-    const seedPorts = db.transaction(() => {
-      for (let port = 25565; port <= 25600; port += 1) {
-        allocStmt.run(nodeId, fqdn, port, fqdn);
-      }
-    });
-    seedPorts();
-
-    setPanelSetting('local_daemon_node_id', String(nodeId));
-    this.persistLocalNodeEnv(token, daemonPort, fqdn, explicitlyEnabled);
-
-    const created = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as DbNode;
-    console.log(
-      `[TigerCloud Panel] Auto-created Primary Local Node "${created.name}" (#${created.id}, ${fqdn}:${daemonPort}, ${specs.cpuCount} vCPU, ${totalRamMb} MB RAM, ${totalDiskMb} MB Disk, Ports 25565-25600).`
-    );
-    return created;
   }
 
   private persistLocalNodeEnv(nodeToken: string, daemonPort: number, vpsIp: string, forceWrite: boolean) {
@@ -277,10 +297,19 @@ export class ServerRuntimeManager {
 
   public async bootstrapLocalNodeOnStartup(mode = 'panel') {
     const autoNode = this.ensureAutoLocalNode(mode);
+    const externalDaemon =
+      String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim().toLowerCase() === 'true' ||
+      String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim() === '1';
+
+    if (externalDaemon) {
+      // Dedicated PM2 process (tigercloud-daemon-node-1) handles the local Daemon on Port 1020
+      return;
+    }
+
     const autoFlag = String(process.env.AUTO_LOCAL_NODE ?? '').trim().toLowerCase();
     const shouldConnectAuto = autoFlag === 'true' || autoFlag === '1' || mode === 'both';
 
-    if (autoNode && (shouldConnectAuto || autoFlag !== 'false')) {
+    if (autoNode && shouldConnectAuto) {
       await this.startLocalDaemonForNode(autoNode.id);
     }
 
@@ -485,11 +514,15 @@ export class ServerRuntimeManager {
   }
 
   private hydrateFromDb() {
-    // Always start clean as offline until a live Docker container or Node Daemon confirms running state
-    db.prepare("UPDATE servers SET status = 'offline' WHERE status != 'offline'").run();
-    const servers = db.prepare('SELECT * FROM servers').all() as DbServer[];
-    for (const srv of servers) {
-      this.ensureState(srv);
+    try {
+      // Always start clean as offline until a live Docker container or Node Daemon confirms running state
+      db.prepare("UPDATE servers SET status = 'offline' WHERE status != 'offline'").run();
+      const servers = db.prepare('SELECT * FROM servers').all() as DbServer[];
+      for (const srv of servers) {
+        this.ensureState(srv);
+      }
+    } catch (err) {
+      console.warn('[TigerCloud Panel] Startup server hydration warning:', err);
     }
   }
 

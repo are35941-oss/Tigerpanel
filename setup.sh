@@ -752,34 +752,51 @@ install_all_in_one() {
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^NODE_TOKEN=' "${APP_DIR}/.env"; then
     EXISTING_NODE_TOKEN="$(grep '^NODE_TOKEN=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
   fi
+  if [[ -z "${EXISTING_NODE_TOKEN}" ]]; then
+    EXISTING_NODE_TOKEN="tc_node_$(openssl rand -hex 24 2>/dev/null || node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+  fi
 
   local NODES_DIR VOLUMES_DIR
   NODES_DIR="$(resolve_writable_dir "${NODES_ENV_BASE}" "${APP_DIR}/data/nodes")"
   VOLUMES_DIR="$(resolve_writable_dir "${VOLUMES_BASE}/${NODE_SLUG}" "${APP_DIR}/data/volumes/${NODE_SLUG}")"
   mkdir -p "${APP_DIR}/data"
 
+  local NODE_ENV_FILE="${NODES_DIR}/${NODE_SLUG}.env"
+  local DAEMON_PROC_NAME="tigercloud-daemon-${NODE_SLUG}"
+
   {
-    echo "MODE=both"
+    echo "MODE=panel"
     echo "NODE_ENV=production"
     echo "PORT=${PANEL_PORT}"
     echo "NODE_SLUG=\"${NODE_SLUG}\""
     echo "DAEMON_PORT=${FINAL_PORT}"
     echo "AUTO_LOCAL_NODE=true"
+    echo "LOCAL_DAEMON_EXTERNAL=true"
     echo "VPS_IP=\"${VPS_IP}\""
     echo "PRIMARY_NODE_NAME=\"Primary-VPS-Node\""
     echo "APP_URL=\"${APP_URL_VAL}\""
     echo "JWT_SECRET=\"${EXISTING_JWT}\""
+    echo "NODE_TOKEN=\"${EXISTING_NODE_TOKEN}\""
     echo "DATABASE_PATH=\"${APP_DIR}/data/tigercloud.sqlite\""
     echo "VOLUMES_DIR=\"${VOLUMES_DIR}\""
     echo "DOCKER_SOCKET=\"/var/run/docker.sock\""
-    if [[ -n "${EXISTING_NODE_TOKEN}" ]]; then
-      echo "NODE_TOKEN=\"${EXISTING_NODE_TOKEN}\""
-    fi
   } > "${APP_DIR}/.env"
   chmod 600 "${APP_DIR}/.env"
 
-  cp "${APP_DIR}/.env" "${NODES_DIR}/${NODE_SLUG}.env"
-  chmod 600 "${NODES_DIR}/${NODE_SLUG}.env"
+  {
+    echo "MODE=daemon"
+    echo "NODE_ENV=production"
+    echo "NODE_SLUG=${NODE_SLUG}"
+    echo "PANEL_URL=http://127.0.0.1:${PANEL_PORT}"
+    echo "NODE_TOKEN=${EXISTING_NODE_TOKEN}"
+    echo "DAEMON_PORT=${FINAL_PORT}"
+    echo "VOLUMES_DIR=${VOLUMES_DIR}"
+    echo "DOCKER_SOCKET=/var/run/docker.sock"
+    if [[ -n "${CLI_CF_TOKEN}" ]]; then
+      echo "CLOUDFLARED_TOKEN=${CLI_CF_TOKEN}"
+    fi
+  } > "${NODE_ENV_FILE}"
+  chmod 600 "${NODE_ENV_FILE}"
 
   if [[ -n "${PANEL_DOMAIN}" ]]; then
     configure_nginx_optional "${NGINX_SERVER_NAME}" "${ENABLE_SSL}" "${SSL_EMAIL}" "${PANEL_PORT}"
@@ -788,16 +805,37 @@ install_all_in_one() {
   open_ufw_ports "${PANEL_PORT}/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp"
 
   start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
-    "MODE=both" \
+    "MODE=panel" \
     "NODE_ENV=production" \
     "PORT=${PANEL_PORT}" \
     "AUTO_LOCAL_NODE=true" \
+    "LOCAL_DAEMON_EXTERNAL=true" \
     "NODE_SLUG=${NODE_SLUG}" \
+    "NODE_TOKEN=${EXISTING_NODE_TOKEN}" \
     "VPS_IP=${VPS_IP}" \
     "DAEMON_PORT=${FINAL_PORT}" \
     "VOLUMES_DIR=${VOLUMES_DIR}"
 
-  echo -e "${CYAN}[*] Waiting for Panel (Port ${PANEL_PORT}) & Local Node Daemon (Port ${FINAL_PORT}) to come ONLINE...${NC}"
+  echo -e "${CYAN}[*] Waiting for TigerCloud Panel (Port ${PANEL_PORT}) to initialize Node #1...${NC}"
+  sleep 2
+
+  local DAEMON_ENV_ARGS=(
+    "MODE=daemon"
+    "NODE_ENV=production"
+    "NODE_SLUG=${NODE_SLUG}"
+    "PANEL_URL=http://127.0.0.1:${PANEL_PORT}"
+    "NODE_TOKEN=${EXISTING_NODE_TOKEN}"
+    "DAEMON_PORT=${FINAL_PORT}"
+    "DAEMON_ENV_FILE=${NODE_ENV_FILE}"
+    "VOLUMES_DIR=${VOLUMES_DIR}"
+  )
+  if [[ -n "${CLI_CF_TOKEN}" ]]; then
+    DAEMON_ENV_ARGS+=("CLOUDFLARED_TOKEN=${CLI_CF_TOKEN}")
+  fi
+
+  start_managed_service "${DAEMON_PROC_NAME}" "${NODE_ENV_FILE}" "${DAEMON_ENV_ARGS[@]}"
+
+  echo -e "${CYAN}[*] Waiting for ${DAEMON_PROC_NAME} (Port ${FINAL_PORT}) handshake with Panel...${NC}"
   sleep 3
 
   echo ""
@@ -807,11 +845,11 @@ install_all_in_one() {
   echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC} (${APP_URL_VAL})"
   echo -e "  Panel Port  : ${CYAN}Port ${PANEL_PORT}${NC} (Bound to 0.0.0.0:${PANEL_PORT})"
   echo -e "  Node #1     : ${GREEN}Primary-VPS-Node ONLINE${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk)"
-  echo -e "  Daemon Port : ${CYAN}Port ${FINAL_PORT}${NC} (Zero-Systemd PM2/nohup supervised)"
-  echo -e "  Node Config : ${CYAN}${NODES_DIR}/${NODE_SLUG}.env${NC}"
+  echo -e "  Daemon Port : ${CYAN}Port ${FINAL_PORT}${NC} (${DAEMON_PROC_NAME} · PM2/nohup supervised)"
+  echo -e "  Node Config : ${CYAN}${NODE_ENV_FILE}${NC}"
   echo -e "  Volumes Dir : ${CYAN}${VOLUMES_DIR}${NC}"
   echo -e "  First User  : Register at ${CYAN}${APP_URL_VAL}/register${NC} to claim ${GOLD}OWNER${NC} role."
-  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC} (or ${DIM}${RUN_DIR}/tigercloud-panel.log${NC})"
+  echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC} & ${DIM}pm2 logs ${DAEMON_PROC_NAME}${NC}"
   echo ""
 }
 

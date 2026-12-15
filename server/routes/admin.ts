@@ -992,7 +992,7 @@ export function createAdminRouter(
       .prepare('SELECT * FROM node_allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1')
       .get(targetNodeId) as DbNodeAllocation | undefined;
 
-    const newIp = freeAlloc?.ip ?? `198.51.100.${20 + targetNodeId * 5}`;
+    const newIp = freeAlloc?.ip ?? targetNode.fqdn;
     const newPort = freeAlloc?.port ?? srv.port;
 
     runtime.triggerPowerAction(id, 'stop');

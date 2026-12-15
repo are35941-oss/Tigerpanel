@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -16,6 +16,13 @@ import { TunnelManager } from './server/tunnels';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Load .env from current working directory and app root before reading PORT/MODE
+dotenv.config();
+const appRootEnv = path.resolve(__dirname, '.env');
+if (fs.existsSync(appRootEnv)) {
+  dotenv.config({ path: appRootEnv, override: false });
+}
 
 const MODE = String(process.env.MODE || 'panel').trim().toLowerCase();
 const parsedPort = Number.parseInt(String(process.env.PORT ?? '3000').trim(), 10);
@@ -61,16 +68,38 @@ async function startPanelServer() {
     const indexHtml = path.join(distDir, 'index.html');
 
     app.use(express.static(distDir, { index: 'index.html' }));
-    app.get('*', (_req, res) => {
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res
-          .status(503)
-          .send('TigerCloud Panel frontend build missing (dist/index.html). Run: npm run build');
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+        return next();
       }
+      if (fs.existsSync(indexHtml)) {
+        return res.sendFile(indexHtml);
+      }
+      return res
+        .status(503)
+        .send('TigerCloud Panel frontend build missing (dist/index.html). Run: npm run build');
     });
   }
+
+  // Catch malformed JSON payloads or unexpected route errors cleanly so connections never drop empty
+  app.use(
+    (
+      err: Error & { status?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+      const message =
+        err?.type === 'entity.parse.failed'
+          ? 'Malformed JSON request body.'
+          : status >= 500
+            ? 'Internal server error.'
+            : err?.message || 'Request failed.';
+      res.status(status).json({ error: message });
+    }
+  );
 
   const httpServer = http.createServer(app);
   runtime.attachWebSocket(httpServer);
