@@ -51,6 +51,7 @@ CLI_PANEL_URL=""
 CLI_NODE_TOKEN=""
 CLI_CF_TOKEN=""
 CLI_DAEMON_PORT="1020"
+CLI_PANEL_PORT=""
 CLI_PORT_EXPLICIT="false"
 CLI_NODE_NAME=""
 CLI_DOMAIN=""
@@ -66,19 +67,20 @@ Usage:
 
   1) Install Panel + Local Node (All-in-One, auto-detects VPS IP/RAM/Disk/CPU):
     bash setup.sh --all
-    bash setup.sh --panel
+    bash setup.sh --panel --panel-port=8080
 
   2) Install Multi-Node Daemon (supports multiple isolated nodes on 1 or more machines):
     bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" --port="1020" --name="node-1"
     bash setup.sh --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_yyyyy" --port="1021" --name="node-2"
 
   3) Install Panel Only (without local daemon):
-    bash setup.sh --panel-only
+    bash setup.sh --panel-only --panel-port=8080
 
 Options:
-  --all                   Install Panel (Port 3000) + Primary Local Node Daemon (Port 1020)
+  --all                   Install Panel (custom port, default 3000) + Primary Local Node Daemon (Port 1020)
   --panel                 Alias for --all (or Panel URL when combined with --daemon)
   --panel=<URL>           TigerCloud Panel URL for --daemon mode (e.g. https://panel.tigercloud.in)
+  --panel-port=<PORT>     Custom port for the TigerCloud Web Panel (1-65535, default: 3000)
   --panel-only            Install only the TigerCloud Web Panel (no local daemon)
   --daemon                Install and start an isolated Node Daemon non-interactively
   --token=<TOKEN>         Node Auth Token generated in Admin -> Nodes (tc_node_...)
@@ -149,6 +151,14 @@ parse_args() {
         ;;
       --cf-token)
         CLI_CF_TOKEN="${2:-}"
+        shift 2
+        ;;
+      --panel-port=*)
+        CLI_PANEL_PORT="${1#*=}"
+        shift
+        ;;
+      --panel-port)
+        CLI_PANEL_PORT="${2:-3000}"
         shift 2
         ;;
       --port=*)
@@ -256,6 +266,42 @@ find_available_port() {
     attempts=$((attempts + 1))
   done
   printf '%d' "${port}"
+}
+
+resolve_panel_port() {
+  local daemon_port="${1:-1020}"
+  local candidate="${CLI_PANEL_PORT:-}"
+
+  while true; do
+    if [[ -z "${candidate}" ]]; then
+      if [[ -t 0 ]]; then
+        read -rp "$(echo -e "${GOLD}Enter custom port for TigerCloud Panel [default: 3000]: ${NC}")" candidate
+      fi
+      candidate="${candidate:-3000}"
+    fi
+
+    candidate="$(printf '%s' "${candidate}" | tr -d '[:space:]')"
+    if ! [[ "${candidate}" =~ ^[0-9]+$ ]] || (( candidate < 1 || candidate > 65535 )); then
+      echo -e "${RED}[ERROR] Invalid port '${candidate}'. Enter a number between 1 and 65535.${NC}" >&2
+      if [[ -n "${CLI_PANEL_PORT}" || ! -t 0 ]]; then
+        exit 1
+      fi
+      candidate=""
+      continue
+    fi
+
+    if (( candidate == 1020 || candidate == daemon_port )); then
+      echo -e "${RED}[ERROR] Port ${candidate} conflicts with the Node Daemon port (${daemon_port}). Choose a different port.${NC}" >&2
+      if [[ -n "${CLI_PANEL_PORT}" || ! -t 0 ]]; then
+        exit 1
+      fi
+      candidate=""
+      continue
+    fi
+
+    printf '%d' "${candidate}"
+    return 0
+  done
 }
 
 print_banner() {
@@ -467,13 +513,14 @@ configure_nginx_optional() {
   local PANEL_DOMAIN="$1"
   local ENABLE_SSL="$2"
   local SSL_EMAIL="$3"
+  local PANEL_PORT="${4:-3000}"
 
   if ! command -v apt-get >/dev/null 2>&1 || ([[ "${EUID}" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1); then
     echo -e "${GOLD}[!] Skipping Nginx reverse proxy setup in restricted container environment.${NC}"
     return 0
   fi
 
-  echo -e "${CYAN}[*] Installing & configuring Nginx reverse proxy (HTTP + WebSockets)...${NC}"
+  echo -e "${CYAN}[*] Installing & configuring Nginx reverse proxy (HTTP + WebSockets -> 127.0.0.1:${PANEL_PORT})...${NC}"
   run_privileged apt-get install -y nginx
 
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -490,7 +537,7 @@ server {
     client_max_body_size 100M;
 
     location / {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:${PANEL_PORT};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -503,7 +550,7 @@ server {
     }
 
     location /ws/ {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:${PANEL_PORT};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -566,8 +613,15 @@ start_managed_service() {
     pm2 delete "${PROC_NAME}" >/dev/null 2>&1 || true
 
     local PM2_OK=false
-    if [[ -f "${APP_DIR}/ecosystem.config.js" ]]; then
-      if env "$@" pm2 start "${APP_DIR}/ecosystem.config.js" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
+    local ECOSYSTEM_FILE=""
+    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
+      ECOSYSTEM_FILE="${APP_DIR}/ecosystem.config.cjs"
+    elif [[ -f "${APP_DIR}/ecosystem.config.js" ]]; then
+      ECOSYSTEM_FILE="${APP_DIR}/ecosystem.config.js"
+    fi
+
+    if [[ -n "${ECOSYSTEM_FILE}" ]]; then
+      if env "$@" pm2 start "${ECOSYSTEM_FILE}" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
         PM2_OK=true
       fi
     fi
@@ -653,13 +707,16 @@ install_all_in_one() {
   echo -e "    Total Disk: ${CYAN}${DISK_MB} MB${NC}"
   echo -e "    Node Port : ${CYAN}${FINAL_PORT}${NC} (${NODE_SLUG})"
 
+  local PANEL_PORT
+  PANEL_PORT="$(resolve_panel_port "${FINAL_PORT}")"
+
   local PANEL_DOMAIN="${CLI_DOMAIN}"
   local ENABLE_SSL="n"
   local SSL_EMAIL=""
 
   if [[ -z "${CLI_MODE}" && -t 0 ]]; then
     echo ""
-    read -rp "$(echo -e "${GOLD}Enter Panel Domain (or press Enter to use ${VPS_IP}): ${NC}")" PANEL_DOMAIN
+    read -rp "$(echo -e "${GOLD}Enter Panel Domain (or press Enter to use ${VPS_IP}:${PANEL_PORT}): ${NC}")" PANEL_DOMAIN
     if [[ -n "${PANEL_DOMAIN}" ]]; then
       read -rp "$(echo -e "${GOLD}Configure free Let's Encrypt SSL with Certbot? (y/N): ${NC}")" ENABLE_SSL
       if [[ "${ENABLE_SSL,,}" == "y" ]]; then
@@ -677,7 +734,7 @@ install_all_in_one() {
   if [[ -n "${PANEL_DOMAIN}" ]]; then
     APP_URL_VAL="${SCHEME}://${PANEL_DOMAIN}"
   else
-    APP_URL_VAL="http://${VPS_IP}:3000"
+    APP_URL_VAL="http://${VPS_IP}:${PANEL_PORT}"
   fi
 
   echo -e "${CYAN}[*] Installing dependencies & building TigerCloud Panel frontend...${NC}"
@@ -704,7 +761,7 @@ install_all_in_one() {
   {
     echo "MODE=both"
     echo "NODE_ENV=production"
-    echo "PORT=3000"
+    echo "PORT=${PANEL_PORT}"
     echo "NODE_SLUG=\"${NODE_SLUG}\""
     echo "DAEMON_PORT=${FINAL_PORT}"
     echo "AUTO_LOCAL_NODE=true"
@@ -725,28 +782,30 @@ install_all_in_one() {
   chmod 600 "${NODES_DIR}/${NODE_SLUG}.env"
 
   if [[ -n "${PANEL_DOMAIN}" ]]; then
-    configure_nginx_optional "${NGINX_SERVER_NAME}" "${ENABLE_SSL}" "${SSL_EMAIL}"
+    configure_nginx_optional "${NGINX_SERVER_NAME}" "${ENABLE_SSL}" "${SSL_EMAIL}" "${PANEL_PORT}"
   fi
 
-  open_ufw_ports "3000/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp"
+  open_ufw_ports "${PANEL_PORT}/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp"
 
   start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
     "MODE=both" \
     "NODE_ENV=production" \
+    "PORT=${PANEL_PORT}" \
     "AUTO_LOCAL_NODE=true" \
     "NODE_SLUG=${NODE_SLUG}" \
     "VPS_IP=${VPS_IP}" \
     "DAEMON_PORT=${FINAL_PORT}" \
     "VOLUMES_DIR=${VOLUMES_DIR}"
 
-  echo -e "${CYAN}[*] Waiting for Panel (Port 3000) & Local Node Daemon (Port ${FINAL_PORT}) to come ONLINE...${NC}"
+  echo -e "${CYAN}[*] Waiting for Panel (Port ${PANEL_PORT}) & Local Node Daemon (Port ${FINAL_PORT}) to come ONLINE...${NC}"
   sleep 3
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "${GREEN}  TigerCloud Panel + Primary Local Node Installed & ONLINE!${NC}"
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "  Panel URL   : ${CYAN}${APP_URL_VAL}${NC} (Direct: http://${VPS_IP}:3000)"
+  echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC} (${APP_URL_VAL})"
+  echo -e "  Panel Port  : ${CYAN}Port ${PANEL_PORT}${NC} (Bound to 0.0.0.0:${PANEL_PORT})"
   echo -e "  Node #1     : ${GREEN}Primary-VPS-Node ONLINE${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk)"
   echo -e "  Daemon Port : ${CYAN}Port ${FINAL_PORT}${NC} (Zero-Systemd PM2/nohup supervised)"
   echo -e "  Node Config : ${CYAN}${NODES_DIR}/${NODE_SLUG}.env${NC}"
@@ -769,12 +828,14 @@ install_panel_only() {
 
   local VPS_IP
   VPS_IP="$(detect_public_ip)"
+  local PANEL_PORT
+  PANEL_PORT="$(resolve_panel_port "1020")"
   local PANEL_DOMAIN="${CLI_DOMAIN}"
   local ENABLE_SSL="n"
   local SSL_EMAIL=""
 
   if [[ -z "${PANEL_DOMAIN}" && -t 0 ]]; then
-    read -rp "$(echo -e "${GOLD}Enter Panel Domain or Server IP (default: ${VPS_IP}): ${NC}")" PANEL_DOMAIN
+    read -rp "$(echo -e "${GOLD}Enter Panel Domain or press Enter to use ${VPS_IP}:${PANEL_PORT}: ${NC}")" PANEL_DOMAIN
   fi
   PANEL_DOMAIN="${PANEL_DOMAIN:-_}"
 
@@ -802,13 +863,13 @@ install_panel_only() {
     SCHEME="https"
   fi
   local APP_URL_VAL="${SCHEME}://${PANEL_DOMAIN}"
-  [[ "${PANEL_DOMAIN}" == "_" ]] && APP_URL_VAL="http://${VPS_IP}:3000"
+  [[ "${PANEL_DOMAIN}" == "_" ]] && APP_URL_VAL="http://${VPS_IP}:${PANEL_PORT}"
 
   mkdir -p "${APP_DIR}/data"
   cat > "${APP_DIR}/.env" <<EOF
 MODE=panel
 NODE_ENV=production
-PORT=3000
+PORT=${PANEL_PORT}
 AUTO_LOCAL_NODE=false
 VPS_IP="${VPS_IP}"
 APP_URL="${APP_URL_VAL}"
@@ -818,20 +879,22 @@ EOF
   chmod 600 "${APP_DIR}/.env"
 
   if [[ "${PANEL_DOMAIN}" != "_" ]]; then
-    configure_nginx_optional "${PANEL_DOMAIN}" "${ENABLE_SSL}" "${SSL_EMAIL}"
+    configure_nginx_optional "${PANEL_DOMAIN}" "${ENABLE_SSL}" "${SSL_EMAIL}" "${PANEL_PORT}"
   fi
-  open_ufw_ports "3000/tcp" "80/tcp" "443/tcp"
+  open_ufw_ports "${PANEL_PORT}/tcp" "80/tcp" "443/tcp"
 
   start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
     "MODE=panel" \
     "NODE_ENV=production" \
+    "PORT=${PANEL_PORT}" \
     "AUTO_LOCAL_NODE=false"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "${GREEN}  TigerCloud Panel (Panel Only) Installed & Running!${NC}"
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "  Panel URL   : ${CYAN}${APP_URL_VAL}${NC}"
+  echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC} (${APP_URL_VAL})"
+  echo -e "  Panel Port  : ${CYAN}Port ${PANEL_PORT}${NC} (Bound to 0.0.0.0:${PANEL_PORT})"
   echo -e "  First User  : Register at ${CYAN}${APP_URL_VAL}/register${NC} to claim ${GOLD}OWNER${NC} role."
   echo -e "  Add Nodes   : Create Nodes in Admin -> Nodes and run the 1-line --daemon command."
   echo -e "  Logs        : ${DIM}pm2 logs tigercloud-panel${NC} (or ${DIM}${RUN_DIR}/tigercloud-panel.log${NC})"

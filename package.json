@@ -37,6 +37,7 @@
     "qrcode": "^1.5.4",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "react-is": "^19.0.0",
     "recharts": "^3.11.3",
     "speakeasy": "^2.0.0",
     "tar": "^8.1.8",

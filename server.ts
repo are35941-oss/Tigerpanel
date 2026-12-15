@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import express from 'express';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
 import { startDaemonAgent } from './server/daemon';
 import { createAuthMiddleware } from './server/middleware';
 import { createAdminRouter } from './server/routes/admin';
@@ -12,8 +14,13 @@ import { createMinecraftToolsRouter } from './server/routes/minecraftTools';
 import { ServerRuntimeManager } from './server/runtime';
 import { TunnelManager } from './server/tunnels';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const MODE = String(process.env.MODE || 'panel').trim().toLowerCase();
-const PORT = Number(process.env.PORT) || 3000;
+const parsedPort = Number.parseInt(String(process.env.PORT ?? '3000').trim(), 10);
+const PORT = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3000;
+const HOST = '0.0.0.0';
 const JWT_SECRET =
   process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16
     ? process.env.JWT_SECRET.trim()
@@ -34,6 +41,11 @@ async function startPanelServer() {
   app.use('/api', createMinecraftToolsRouter(runtime, tunnels, auth));
   app.use('/api/admin', createAdminRouter(runtime, tunnels, auth));
 
+  // Unmatched API endpoints return JSON 404 instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -43,19 +55,29 @@ async function startPanelServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const distDir = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'))
+      ? path.resolve(__dirname, 'dist')
+      : path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.join(distDir, 'index.html');
+
+    app.use(express.static(distDir, { index: 'index.html' }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res
+          .status(503)
+          .send('TigerCloud Panel frontend build missing (dist/index.html). Run: npm run build');
+      }
     });
   }
 
   const httpServer = http.createServer(app);
   runtime.attachWebSocket(httpServer);
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(
-      `[TigerCloud Panel] Mode=${MODE} listening on http://0.0.0.0:${PORT} (Engine: ${runtime.getEngineInfo().mode})`
+      `[TigerCloud Panel] Mode=${MODE} listening on http://${HOST}:${PORT} (Engine: ${runtime.getEngineInfo().mode})`
     );
     runtime.setPanelListenPort(PORT);
     runtime

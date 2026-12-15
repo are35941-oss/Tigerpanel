@@ -1,0 +1,87 @@
+// PM2 Ecosystem Configuration for TigerCloud Panel & Multi-Node Daemons (Zero-Systemd · CommonJS)
+// Automatically reads .env so custom PORT and settings persist across PM2 restarts.
+// Works seamlessly with "type": "module" in package.json on Node 20/22.
+
+const fs = require('fs');
+const path = require('path');
+
+function loadEnvFile(filePath) {
+  const parsed = {};
+  try {
+    if (!fs.existsSync(filePath)) return parsed;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      parsed[key] = val;
+    }
+  } catch {
+    // Ignore unreadable .env and fall back to process.env / defaults
+  }
+  return parsed;
+}
+
+const appDir = __dirname;
+const dotEnv = loadEnvFile(path.join(appDir, '.env'));
+const tsxBin = path.join(appDir, 'node_modules', '.bin', 'tsx');
+const nodeSlug =
+  (process.env.NODE_SLUG || dotEnv.NODE_SLUG || 'node-1').replace(/[^a-zA-Z0-9_-]/g, '') || 'node-1';
+
+const panelPort = process.env.PORT || dotEnv.PORT || '3000';
+const daemonPort = process.env.DAEMON_PORT || dotEnv.DAEMON_PORT || '1020';
+
+module.exports = {
+  apps: [
+    {
+      name: 'tigercloud-panel',
+      script: tsxBin,
+      args: 'server.ts',
+      cwd: appDir,
+      interpreter: 'none',
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      watch: false,
+      max_restarts: 30,
+      restart_delay: 3000,
+      env: {
+        ...dotEnv,
+        NODE_ENV: 'production',
+        MODE: process.env.MODE || dotEnv.MODE || 'both',
+        PORT: panelPort,
+        DAEMON_PORT: daemonPort,
+      },
+    },
+    {
+      name: `tigercloud-daemon-${nodeSlug}`,
+      script: tsxBin,
+      args: 'server.ts',
+      cwd: appDir,
+      interpreter: 'none',
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      watch: false,
+      max_restarts: 50,
+      restart_delay: 3000,
+      env: {
+        NODE_ENV: 'production',
+        MODE: 'daemon',
+        NODE_SLUG: nodeSlug,
+        DAEMON_PORT: daemonPort,
+        DAEMON_ENV_FILE: process.env.DAEMON_ENV_FILE || `/opt/tigercloud/nodes/${nodeSlug}.env`,
+        VOLUMES_DIR: process.env.VOLUMES_DIR || `/var/lib/tigercloud/volumes/${nodeSlug}`,
+      },
+    },
+  ],
+};
