@@ -1,0 +1,35 @@
+# TigerCloud Panel & Multi-Node Docker Stack for Docker-Supported VPS
+# Run: docker compose up -d --build
+#
+# Notes:
+# - Uses host networking + /var/run/docker.sock + identical /var/lib/tigercloud host/container paths
+#   so sibling game server containers (Minecraft, Discord bots, etc.) bind host ports directly
+#   and always share the exact server files managed in the Panel File Manager.
+
+services:
+  tigercloud:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tigercloud-panel
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODE_ENV: production
+      MODE: ${MODE:-both}
+      PORT: ${PORT:-3000}
+      DAEMON_PORT: ${DAEMON_PORT:-1020}
+      AUTO_LOCAL_NODE: ${AUTO_LOCAL_NODE:-true}
+      VPS_IP: ${VPS_IP:-127.0.0.1}
+      PRIMARY_NODE_NAME: ${PRIMARY_NODE_NAME:-Primary-VPS-Node}
+      APP_URL: ${APP_URL:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      DATA_ROOT: /var/lib/tigercloud/data
+      SERVERS_DIR: /var/lib/tigercloud/volumes
+      BACKUPS_DIR: /var/lib/tigercloud/backups
+      VOLUMES_DIR: /var/lib/tigercloud/volumes
+      DATABASE_PATH: /var/lib/tigercloud/data/tigercloud.sqlite
+      DOCKER_SOCKET: /var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/tigercloud:/var/lib/tigercloud

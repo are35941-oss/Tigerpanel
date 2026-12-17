@@ -23,6 +23,7 @@ import {
   getPanelSetting,
   getServerBackupsDir,
   getServerFilesDir,
+  SERVERS_FS_ROOT,
   setPanelSetting,
 } from './db';
 import { DaemonAgentHandle, startDaemonAgent } from './daemon';
@@ -363,7 +364,9 @@ export class ServerRuntimeManager {
       ? findNextAvailableDaemonPort(usedActivePorts, preferredPort)
       : preferredPort;
     const nodeSlug = `node-${node.id}`;
-    const volumesDir = path.resolve(process.cwd(), 'data', 'volumes', nodeSlug);
+    const volumesDir =
+      process.env.VOLUMES_DIR?.trim() ||
+      (this.localDaemonHandles.size === 0 ? SERVERS_FS_ROOT : path.resolve(SERVERS_FS_ROOT, nodeSlug));
 
     try {
       const handle = await startDaemonAgent({

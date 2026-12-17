@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { startDaemonAgent } from './server/daemon';
+import { DATA_ROOT } from './server/db';
 import { createAuthMiddleware } from './server/middleware';
 import { createAdminRouter } from './server/routes/admin';
 import { createAuthAndAccountRouter } from './server/routes/authAndAccount';
@@ -24,14 +25,31 @@ if (fs.existsSync(appRootEnv)) {
   dotenv.config({ path: appRootEnv, override: false });
 }
 
+function resolveJwtSecret(): string {
+  const fromEnv = process.env.JWT_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 16) {
+    return fromEnv;
+  }
+  const secretFile = path.join(DATA_ROOT, '.jwt_secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
 const MODE = String(process.env.MODE || 'panel').trim().toLowerCase();
 const parsedPort = Number.parseInt(String(process.env.PORT ?? '3000').trim(), 10);
 const PORT = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3000;
 const HOST = '0.0.0.0';
-const JWT_SECRET =
-  process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16
-    ? process.env.JWT_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+const JWT_SECRET = resolveJwtSecret();
 
 async function startPanelServer() {
   const app = express();
@@ -42,6 +60,19 @@ async function startPanelServer() {
   const runtime = new ServerRuntimeManager(JWT_SECRET);
   const tunnels = new TunnelManager();
   const auth = createAuthMiddleware(JWT_SECRET);
+
+  app.get('/api/health', (_req, res) => {
+    const engine = runtime.getEngineInfo();
+    res.json({
+      status: 'ok',
+      mode: MODE,
+      port: PORT,
+      engine: engine.mode,
+      dockerAvailable: engine.dockerAvailable,
+      connectedNodes: engine.connectedNodes,
+      uptimeSec: Math.floor(process.uptime()),
+    });
+  });
 
   app.use('/api', createAuthAndAccountRouter(runtime, auth));
   app.use('/api', createClientServersRouter(runtime, tunnels, auth));

@@ -62,6 +62,32 @@ bash setup.sh
 
 ---
 
+## Docker VPS Deployment (`docker compose`)
+
+TigerCloud includes a production `Dockerfile` and `docker-compose.yml` configured with `network_mode: host`, host Docker socket forwarding (`/var/run/docker.sock`), and identical host/container volume paths (`/var/lib/tigercloud`) so game server containers created inside the Panel bind VPS ports directly and share files with the File Manager.
+
+### Option A: Automated via `setup.sh --docker`
+Installs Docker Engine + Compose plugin if needed, prompts for your Panel port, configures `.env`, opens UFW ports (`PANEL_PORT`, `1020`, `25565:25600` TCP/UDP), and builds & launches the stack:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/are35941-oss/Tigerpanel/main/setup.sh) --docker
+```
+
+### Option B: Manual `docker compose`
+
+```bash
+git clone https://github.com/are35941-oss/Tigerpanel.git
+cd Tigerpanel
+mkdir -p /var/lib/tigercloud/data /var/lib/tigercloud/volumes /var/lib/tigercloud/backups
+docker compose up -d --build
+```
+
+Then open `http://<YOUR_VPS_IP>:3000/register` (or your custom `PORT`) to create the initial **OWNER** account.
+
+Healthcheck endpoint: `GET /api/health`
+
+---
+
 ## Local Development
 
 ```bash

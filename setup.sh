@@ -14,6 +14,8 @@ set -euo pipefail
 #        --daemon --panel="https://YOUR_PANEL_URL" --token="tc_node_xxxxx" --port="1020" --name="node-1"
 #   3) Panel Only (No local daemon):
 #      bash setup.sh --panel-only
+#   4) Docker Compose VPS Stack (Containerized Panel + Local Node + Host Docker Socket):
+#      bash setup.sh --docker
 # ==============================================================================
 
 CYAN='\033[1;36m'
@@ -76,12 +78,16 @@ Usage:
   3) Install Panel Only (without local daemon):
     bash setup.sh --panel-only --panel-port=8080
 
+  4) Docker Compose Stack (Containerized Panel + Local Node for Docker VPS):
+    bash setup.sh --docker --panel-port=3000
+
 Options:
   --all                   Install Panel (custom port, default 3000) + Primary Local Node Daemon (Port 1020)
   --panel                 Alias for --all (or Panel URL when combined with --daemon)
   --panel=<URL>           TigerCloud Panel URL for --daemon mode (e.g. https://panel.tigercloud.in)
   --panel-port=<PORT>     Custom port for the TigerCloud Web Panel (1-65535, default: 3000)
   --panel-only            Install only the TigerCloud Web Panel (no local daemon)
+  --docker                Deploy containerized Panel + Local Node via Docker Compose (port 3000/custom)
   --daemon                Install and start an isolated Node Daemon non-interactively
   --token=<TOKEN>         Node Auth Token generated in Admin -> Nodes (tc_node_...)
   --name=<NODE_SLUG>      Unique Node Slug for Multi-Node isolation (e.g. node-1, node-2)
@@ -107,6 +113,10 @@ parse_args() {
         ;;
       --panel-install)
         CLI_MODE="all"
+        shift
+        ;;
+      --docker)
+        CLI_MODE="docker"
         shift
         ;;
       --daemon)
@@ -473,6 +483,9 @@ install_docker_engine() {
   else
     echo -e "${GOLD}[!] Non-root restricted environment detected; skipping Docker Engine installation.${NC}"
   fi
+  if [[ -n "${SUDO_USER:-}" ]] && getent group docker >/dev/null 2>&1; then
+    run_privileged usermod -aG docker "${SUDO_USER}" || true
+  fi
   start_docker_gracefully
 }
 
@@ -630,7 +643,9 @@ start_managed_service() {
       if env "$@" pm2 start "${TSX_BIN}" \
         --name "${PROC_NAME}" \
         --cwd "${APP_DIR}" \
+        --interpreter none \
         --restart-delay 3000 \
+        --update-env \
         -- server.ts >/dev/null 2>&1; then
         PM2_OK=true
       fi
@@ -778,6 +793,9 @@ install_all_in_one() {
     echo "JWT_SECRET=\"${EXISTING_JWT}\""
     echo "NODE_TOKEN=\"${EXISTING_NODE_TOKEN}\""
     echo "DATABASE_PATH=\"${APP_DIR}/data/tigercloud.sqlite\""
+    echo "DATA_ROOT=\"${APP_DIR}/data\""
+    echo "SERVERS_DIR=\"${VOLUMES_DIR}\""
+    echo "BACKUPS_DIR=\"${APP_DIR}/data/backups\""
     echo "VOLUMES_DIR=\"${VOLUMES_DIR}\""
     echo "DOCKER_SOCKET=\"/var/run/docker.sock\""
   } > "${APP_DIR}/.env"
@@ -802,7 +820,7 @@ install_all_in_one() {
     configure_nginx_optional "${NGINX_SERVER_NAME}" "${ENABLE_SSL}" "${SSL_EMAIL}" "${PANEL_PORT}"
   fi
 
-  open_ufw_ports "${PANEL_PORT}/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp"
+  open_ufw_ports "${PANEL_PORT}/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp" "25565:25600/udp"
 
   start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
     "MODE=panel" \
@@ -814,6 +832,9 @@ install_all_in_one() {
     "NODE_TOKEN=${EXISTING_NODE_TOKEN}" \
     "VPS_IP=${VPS_IP}" \
     "DAEMON_PORT=${FINAL_PORT}" \
+    "DATA_ROOT=${APP_DIR}/data" \
+    "SERVERS_DIR=${VOLUMES_DIR}" \
+    "BACKUPS_DIR=${APP_DIR}/data/backups" \
     "VOLUMES_DIR=${VOLUMES_DIR}"
 
   echo -e "${CYAN}[*] Waiting for TigerCloud Panel (Port ${PANEL_PORT}) to initialize Node #1...${NC}"
@@ -1015,7 +1036,7 @@ install_daemon() {
   } > "${NODE_ENV_FILE}"
   chmod 600 "${NODE_ENV_FILE}"
 
-  open_ufw_ports "${FINAL_PORT}/tcp" "25565:25600/tcp"
+  open_ufw_ports "${FINAL_PORT}/tcp" "25565:25600/tcp" "25565:25600/udp"
 
   echo -e "${CYAN}[*] Installing Daemon runtime dependencies...${NC}"
   cd "${APP_DIR}"
@@ -1060,6 +1081,107 @@ install_daemon() {
   echo ""
 }
 
+install_docker_compose() {
+  echo -e "${BLUE}==============================================================${NC}"
+  echo -e "${CYAN}  OPTION 4: DOCKER COMPOSE VPS DEPLOYMENT (PANEL + LOCAL NODE)${NC}"
+  echo -e "${BLUE}==============================================================${NC}"
+
+  install_docker_engine
+  ensure_app_checkout
+
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    echo -e "${RED}[ERROR] Docker Engine must be running on this VPS to deploy via Docker Compose.${NC}"
+    exit 1
+  fi
+
+  local COMPOSE_CMD=""
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD="docker compose"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD="docker-compose"
+  else
+    echo -e "${CYAN}[*] Installing docker-compose-plugin...${NC}"
+    if command -v apt-get >/dev/null 2>&1; then
+      run_privileged apt-get update -y || true
+      run_privileged apt-get install -y docker-compose-plugin || run_privileged apt-get install -y docker-compose || true
+    elif command -v dnf >/dev/null 2>&1; then
+      run_privileged dnf install -y docker-compose-plugin || true
+    elif command -v apk >/dev/null 2>&1; then
+      run_privileged apk add --no-cache docker-cli-compose || true
+    fi
+
+    if docker compose version >/dev/null 2>&1; then
+      COMPOSE_CMD="docker compose"
+    elif command -v docker-compose >/dev/null 2>&1; then
+      COMPOSE_CMD="docker-compose"
+    else
+      echo -e "${RED}[ERROR] Docker Compose plugin is not available. Install docker-compose-plugin and retry.${NC}"
+      exit 1
+    fi
+  fi
+
+  if [[ ! -f "${APP_DIR}/docker-compose.yml" || ! -f "${APP_DIR}/Dockerfile" ]]; then
+    echo -e "${RED}[ERROR] Dockerfile / docker-compose.yml missing in ${APP_DIR}.${NC}"
+    exit 1
+  fi
+
+  local VPS_IP
+  VPS_IP="$(detect_public_ip)"
+  local PANEL_PORT
+  PANEL_PORT="$(resolve_panel_port "1020")"
+
+  run_privileged mkdir -p /var/lib/tigercloud/data /var/lib/tigercloud/volumes /var/lib/tigercloud/backups
+  run_privileged chmod -R 755 /var/lib/tigercloud
+
+  local EXISTING_JWT=""
+  if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
+    EXISTING_JWT="$(grep '^JWT_SECRET=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
+  fi
+  if [[ -z "${EXISTING_JWT}" ]]; then
+    EXISTING_JWT="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+  fi
+
+  local APP_URL_VAL="http://${VPS_IP}:${PANEL_PORT}"
+  if [[ -n "${CLI_DOMAIN}" ]]; then
+    APP_URL_VAL="http://${CLI_DOMAIN}"
+  fi
+
+  {
+    echo "MODE=both"
+    echo "NODE_ENV=production"
+    echo "PORT=${PANEL_PORT}"
+    echo "DAEMON_PORT=1020"
+    echo "AUTO_LOCAL_NODE=true"
+    echo "VPS_IP=\"${VPS_IP}\""
+    echo "PRIMARY_NODE_NAME=\"Primary-VPS-Node\""
+    echo "APP_URL=\"${APP_URL_VAL}\""
+    echo "JWT_SECRET=\"${EXISTING_JWT}\""
+  } > "${APP_DIR}/.env"
+  chmod 600 "${APP_DIR}/.env"
+
+  open_ufw_ports "${PANEL_PORT}/tcp" "1020/tcp" "25565:25600/tcp" "25565:25600/udp"
+
+  echo -e "${CYAN}[*] Building & starting TigerCloud container stack via ${COMPOSE_CMD}...${NC}"
+  cd "${APP_DIR}"
+  run_privileged ${COMPOSE_CMD} up -d --build
+
+  echo -e "${CYAN}[*] Waiting for TigerCloud Panel container healthcheck on port ${PANEL_PORT}...${NC}"
+  sleep 4
+
+  echo ""
+  echo -e "${GREEN}==============================================================${NC}"
+  echo -e "${GREEN}  TigerCloud Docker Compose Stack Deployed & Running!${NC}"
+  echo -e "${GREEN}==============================================================${NC}"
+  echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC}"
+  echo -e "  Daemon Port : ${CYAN}Port 1020${NC} (Primary-VPS-Node · Host Network + Docker Socket)"
+  echo -e "  Data Root   : ${CYAN}/var/lib/tigercloud/data${NC}"
+  echo -e "  Server Files: ${CYAN}/var/lib/tigercloud/volumes${NC}"
+  echo -e "  Backups Dir : ${CYAN}/var/lib/tigercloud/backups${NC}"
+  echo -e "  First User  : Register at ${CYAN}http://${VPS_IP}:${PANEL_PORT}/register${NC} to claim ${GOLD}OWNER${NC} role."
+  echo -e "  Manage      : ${DIM}cd ${APP_DIR} && ${COMPOSE_CMD} logs -f${NC}"
+  echo ""
+}
+
 install_playit_agent() {
   echo -e "${CYAN}[*] Installing Playit.gg official APT repository & agent...${NC}"
   run_privileged apt-get update -y
@@ -1099,6 +1221,7 @@ show_status() {
   echo -e "${CYAN}[*] Docker Status:${NC}"
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     echo "Docker Engine: active ($(docker --version))"
+    docker ps --filter "name=tigercloud" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
   else
     echo "Docker Engine: inactive / not available"
   fi
@@ -1111,23 +1234,25 @@ show_status() {
 main_menu() {
   while true; do
     print_banner
-    echo -e "  ${CYAN}1)${NC} Install ${GOLD}Panel + Local Node (All-in-One)${NC}  (Auto-detects RAM/Disk/CPU · Ports 3000 & 1020)"
+    echo -e "  ${CYAN}1)${NC} Install ${GOLD}Panel + Local Node (All-in-One)${NC}  (PM2 + Docker · Ports 3000 & 1020)"
     echo -e "  ${CYAN}2)${NC} Install ${GOLD}External Daemon Node${NC}             (Add 1 or many isolated Nodes · Port 1020/1021/...)"
     echo -e "  ${CYAN}3)${NC} Install ${GOLD}Panel Only${NC}                       (Web Panel without Local Daemon)"
-    echo -e "  ${CYAN}4)${NC} Install ${GOLD}Playit.gg Agent${NC}                  (Optional Zero-Port-Forward Tunnels)"
-    echo -e "  ${CYAN}5)${NC} Check Service Status"
+    echo -e "  ${CYAN}4)${NC} Deploy via ${GOLD}Docker Compose${NC}                (Containerized Panel + Local Node on Docker VPS)"
+    echo -e "  ${CYAN}5)${NC} Install ${GOLD}Playit.gg Agent${NC}                  (Optional Zero-Port-Forward Tunnels)"
+    echo -e "  ${CYAN}6)${NC} Check Service Status"
     echo -e "  ${CYAN}0)${NC} Exit"
     echo ""
-    read -rp "$(echo -e "${GOLD}Select an option [0-5]: ${NC}")" CHOICE
+    read -rp "$(echo -e "${GOLD}Select an option [0-6]: ${NC}")" CHOICE
 
     case "${CHOICE}" in
       1) install_all_in_one; read -rp "Press Enter to return to menu..." _ ;;
       2) install_daemon; read -rp "Press Enter to return to menu..." _ ;;
       3) install_panel_only; read -rp "Press Enter to return to menu..." _ ;;
-      4) install_playit_agent; read -rp "Press Enter to return to menu..." _ ;;
-      5) show_status; read -rp "Press Enter to return to menu..." _ ;;
+      4) install_docker_compose; read -rp "Press Enter to return to menu..." _ ;;
+      5) install_playit_agent; read -rp "Press Enter to return to menu..." _ ;;
+      6) show_status; read -rp "Press Enter to return to menu..." _ ;;
       0) echo -e "${CYAN}Goodbye!${NC}"; exit 0 ;;
-      *) echo -e "${RED}Invalid selection. Choose 0–5.${NC}"; sleep 1 ;;
+      *) echo -e "${RED}Invalid selection. Choose 0–6.${NC}"; sleep 1 ;;
     esac
   done
 }
@@ -1145,6 +1270,9 @@ case "${CLI_MODE}" in
     ;;
   panel-only)
     install_panel_only
+    ;;
+  docker)
+    install_docker_compose
     ;;
   daemon)
     install_daemon "${CLI_PANEL_URL}" "${CLI_NODE_TOKEN}" "${CLI_DAEMON_PORT}" "${CLI_CF_TOKEN}" "${CLI_NODE_NAME}"

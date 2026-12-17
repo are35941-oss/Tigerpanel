@@ -176,9 +176,15 @@ export interface ServerWithMeta extends DbServer {
   user_permissions?: string[];
 }
 
-export const DATA_ROOT = path.resolve(process.cwd(), 'data');
-export const SERVERS_FS_ROOT = path.join(DATA_ROOT, 'servers');
-export const BACKUPS_FS_ROOT = path.join(DATA_ROOT, 'backups');
+export const DATA_ROOT = process.env.DATA_ROOT
+  ? path.resolve(process.env.DATA_ROOT)
+  : path.resolve(process.cwd(), 'data');
+export const SERVERS_FS_ROOT = process.env.SERVERS_DIR
+  ? path.resolve(process.env.SERVERS_DIR)
+  : path.join(DATA_ROOT, 'servers');
+export const BACKUPS_FS_ROOT = process.env.BACKUPS_DIR
+  ? path.resolve(process.env.BACKUPS_DIR)
+  : path.join(DATA_ROOT, 'backups');
 
 function ensureDir(dir: string) {
   if (!fs.existsSync(dir)) {
