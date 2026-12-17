@@ -339,27 +339,39 @@ export function AdminServersSection({
 
   const handleDeleteSrvDb = async (dbId: number) => {
     if (!selectedServer) return;
-    await apiRequest(`/api/admin/servers/${selectedServer.id}/databases/${dbId}`, { method: 'DELETE', token });
-    await loadServerExtras(selectedServer.id);
-    notify('Server database removed.', 'info');
+    try {
+      await apiRequest(`/api/admin/servers/${selectedServer.id}/databases/${dbId}`, { method: 'DELETE', token });
+      await loadServerExtras(selectedServer.id);
+      notify('Server database removed.', 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete database.', 'error');
+    }
   };
 
   const handleAttachMount = async (mountId: number) => {
     if (!selectedServer) return;
-    await apiRequest(`/api/admin/servers/${selectedServer.id}/mounts`, {
-      method: 'POST',
-      token,
-      body: { mount_id: mountId },
-    });
-    await loadServerExtras(selectedServer.id);
-    notify('Mount attached to server.', 'success');
+    try {
+      await apiRequest(`/api/admin/servers/${selectedServer.id}/mounts`, {
+        method: 'POST',
+        token,
+        body: { mount_id: mountId },
+      });
+      await loadServerExtras(selectedServer.id);
+      notify('Mount attached to server.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to attach mount.', 'error');
+    }
   };
 
   const handleDetachMount = async (mountId: number) => {
     if (!selectedServer) return;
-    await apiRequest(`/api/admin/servers/${selectedServer.id}/mounts/${mountId}`, { method: 'DELETE', token });
-    await loadServerExtras(selectedServer.id);
-    notify('Mount detached from server.', 'info');
+    try {
+      await apiRequest(`/api/admin/servers/${selectedServer.id}/mounts/${mountId}`, { method: 'DELETE', token });
+      await loadServerExtras(selectedServer.id);
+      notify('Mount detached from server.', 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to detach mount.', 'error');
+    }
   };
 
   const handleSuspendToggle = async (srv: ServerItem) => {

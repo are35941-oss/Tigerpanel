@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Database,
@@ -96,6 +96,21 @@ function PanelApp() {
         const nextTheme = res.defaultTheme || 'cyber';
         setBranding({ panelName: nextName, panelLogoUrl: nextLogo, defaultTheme: nextTheme });
         document.title = nextName;
+        try {
+          let iconLink = document.querySelector<HTMLLinkElement>("link[rel~='icon']");
+          if (nextLogo) {
+            if (!iconLink) {
+              iconLink = document.createElement('link');
+              iconLink.rel = 'icon';
+              document.head.appendChild(iconLink);
+            }
+            iconLink.href = nextLogo;
+          } else if (iconLink) {
+            iconLink.remove();
+          }
+        } catch {
+          // Ignore DOM head restrictions
+        }
         try {
           if (!localStorage.getItem('tigercloud_theme') && res.defaultTheme) {
             adoptServerTheme(res.defaultTheme);
@@ -544,10 +559,55 @@ function PanelApp() {
   );
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class PanelErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error.' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[TigerCloud UI ErrorBoundary]', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          className="min-h-screen flex items-center justify-center p-6"
+          style={{ backgroundColor: 'var(--tc-bg)', color: 'var(--tc-text)' }}
+        >
+          <div className="tc-card max-w-md w-full rounded-xl p-6 space-y-4 text-center">
+            <h1 className="font-display text-lg font-bold">Something went wrong</h1>
+            <p className="text-xs break-words" style={{ color: 'var(--tc-text-muted)' }}>
+              {this.state.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="tc-btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer"
+            >
+              Reload Panel
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <ToastProvider>
-      <PanelApp />
-    </ToastProvider>
+    <PanelErrorBoundary>
+      <ToastProvider>
+        <PanelApp />
+      </ToastProvider>
+    </PanelErrorBoundary>
   );
 }

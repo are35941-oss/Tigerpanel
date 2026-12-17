@@ -56,7 +56,7 @@ export function AdminDashboardView({
   const loadAll = useCallback(
     async (silent = false) => {
       try {
-        const [ov, loc, nd, ns, srv, usr, keysRes, dbhRes, mntRes] = await Promise.all([
+        const results = await Promise.allSettled([
           apiRequest<AdminOverview>('/api/admin/overview', { token }),
           apiRequest<{ locations: LocationItem[] }>('/api/admin/locations', { token }),
           apiRequest<{ nodes: NodeItem[] }>('/api/admin/nodes', { token }),
@@ -67,15 +67,29 @@ export function AdminDashboardView({
           apiRequest<{ hosts: DatabaseHostItem[] }>('/api/admin/database-hosts', { token }),
           apiRequest<{ mounts: MountItem[] }>('/api/admin/mounts', { token }),
         ]);
-        setOverview(ov);
-        setLocations(loc.locations);
-        setNodes(nd.nodes);
-        setNests(ns.nests);
-        setServers(srv.servers);
-        setUsers(usr.users);
-        setApiKeys(keysRes.keys);
-        setDatabaseHosts(dbhRes.hosts);
-        setMounts(mntRes.mounts);
+
+        const [ov, loc, nd, ns, srv, usr, keysRes, dbhRes, mntRes] = results;
+        if (ov.status === 'fulfilled') setOverview(ov.value);
+        if (loc.status === 'fulfilled') setLocations(loc.value.locations);
+        if (nd.status === 'fulfilled') setNodes(nd.value.nodes);
+        if (ns.status === 'fulfilled') setNests(ns.value.nests);
+        if (srv.status === 'fulfilled') setServers(srv.value.servers);
+        if (usr.status === 'fulfilled') setUsers(usr.value.users);
+        if (keysRes.status === 'fulfilled') setApiKeys(keysRes.value.keys);
+        if (dbhRes.status === 'fulfilled') setDatabaseHosts(dbhRes.value.hosts);
+        if (mntRes.status === 'fulfilled') setMounts(mntRes.value.mounts);
+
+        const firstFailure = results.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected'
+        );
+        if (firstFailure && !silent) {
+          notify(
+            firstFailure.reason instanceof Error
+              ? firstFailure.reason.message
+              : 'Some admin data could not be loaded.',
+            'error'
+          );
+        }
       } catch (err: unknown) {
         if (!silent) {
           notify(err instanceof Error ? err.message : 'Unable to load admin data.', 'error');

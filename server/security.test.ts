@@ -318,5 +318,12 @@ test('5-theme validator, Application API key permissions, mount path safety, and
 
   assert.equal(validateLogoUrl(''), true);
   assert.equal(validateLogoUrl('https://cdn.tigercloud.in/logo.png'), true);
+  assert.equal(validateLogoUrl('/assets/logo.png'), true);
+  assert.equal(validateLogoUrl('//evil.example/logo.png'), false);
+  assert.equal(validateLogoUrl('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), true);
+  assert.equal(validateLogoUrl('data:image/webp;base64,UklGRh4AAABXRUJQVlA4'), true);
+  assert.equal(validateLogoUrl('data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAA'), true);
+  assert.equal(validateLogoUrl('data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+'), false);
+  assert.equal(validateLogoUrl(`data:image/png;base64,${'A'.repeat(760_000)}`), false);
   assert.equal(validateLogoUrl('javascript:alert(1)'), false);
 });

@@ -188,8 +188,12 @@ export const BACKUPS_FS_ROOT = process.env.BACKUPS_DIR
   : path.join(DATA_ROOT, 'backups');
 
 function ensureDir(dir: string) {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  } catch (err) {
+    console.warn(`[TigerCloud DB] Directory check warning (${dir}):`, err);
   }
 }
 
@@ -258,6 +262,25 @@ function openDatabaseWithFallback(filePath: string): Database.Database {
   }
 }
 
+function isContainerEnvironment(): boolean {
+  try {
+    if (fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv')) return true;
+    const envVar = String(process.env.container ?? '').trim().toLowerCase();
+    if (envVar === 'lxc' || envVar === 'docker' || envVar === 'podman' || envVar === 'systemd-nspawn') {
+      return true;
+    }
+    if (fs.existsSync('/proc/1/environ')) {
+      const p1 = fs.readFileSync('/proc/1/environ', 'utf8');
+      if (p1.includes('container=lxc') || p1.includes('container=docker') || p1.includes('container=podman')) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore probe errors
+  }
+  return false;
+}
+
 export const db = openDatabaseWithFallback(dbFilePath);
 try {
   // Disable memory-mapped I/O so LXC/overlayfs/FUSE container filesystems never raise SIGBUS
@@ -270,11 +293,15 @@ try {
 } catch {
   // Ignore if unsupported
 }
-const desiredJournal = String(process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
+const envJournal = String(process.env.SQLITE_JOURNAL_MODE || '').trim().toUpperCase();
+const defaultJournal = isContainerEnvironment() ? 'DELETE' : 'WAL';
+const desiredJournal = envJournal === 'DELETE' || envJournal === 'TRUNCATE' || envJournal === 'WAL' ? envJournal : defaultJournal;
 try {
-  db.pragma(`journal_mode = ${desiredJournal === 'DELETE' ? 'DELETE' : 'WAL'}`);
+  // In LXC/Docker containers, DELETE mode avoids WAL -shm shared-memory mmap that can trigger SIGBUS core dumps
+  db.pragma(`journal_mode = ${desiredJournal}`);
+  db.pragma('synchronous = NORMAL');
 } catch (err) {
-  console.warn('[TigerCloud DB] WAL pragma warning (falling back to DELETE journal mode):', err);
+  console.warn('[TigerCloud DB] Journal pragma warning (falling back to DELETE journal mode):', err);
   try {
     db.pragma('journal_mode = DELETE');
   } catch {

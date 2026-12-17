@@ -34,7 +34,9 @@ else
   SCRIPT_DIR="$(pwd)"
 fi
 
-if [[ -n "${APP_DIR:-}" ]]; then
+if [[ -n "${INSTALL_DIR:-}" ]]; then
+  APP_DIR="${INSTALL_DIR}"
+elif [[ -n "${APP_DIR:-}" ]]; then
   APP_DIR="${APP_DIR}"
 elif [[ -f "${SCRIPT_DIR}/package.json" && -f "${SCRIPT_DIR}/server.ts" ]]; then
   APP_DIR="${SCRIPT_DIR}"
@@ -43,6 +45,7 @@ elif [[ -f "$(pwd)/package.json" && -f "$(pwd)/server.ts" ]]; then
 else
   APP_DIR="/opt/tigercloud/app"
 fi
+INSTALL_DIR="${APP_DIR}"
 
 NODES_ENV_BASE="/opt/tigercloud/nodes"
 VOLUMES_BASE="/var/lib/tigercloud/volumes"
@@ -278,22 +281,49 @@ find_available_port() {
   printf '%d' "${port}"
 }
 
+has_interactive_tty() {
+  [[ -t 0 ]] && return 0
+  if [[ -r /dev/tty && -w /dev/tty ]]; then
+    return 0
+  fi
+  return 1
+}
+
+prompt_read() {
+  local __var="$1"
+  local __prompt="$2"
+  local __default="${3:-}"
+  local __val=""
+  if [[ -t 0 ]]; then
+    read -rp "${__prompt}" __val || __val=""
+  elif [[ -r /dev/tty && -w /dev/tty ]]; then
+    read -rp "${__prompt}" __val < /dev/tty || __val=""
+  else
+    __val=""
+  fi
+  if [[ -z "${__val}" && -n "${__default}" ]]; then
+    __val="${__default}"
+  fi
+  printf -v "${__var}" '%s' "${__val}"
+}
+
 resolve_panel_port() {
   local daemon_port="${1:-1020}"
   local candidate="${CLI_PANEL_PORT:-}"
 
   while true; do
     if [[ -z "${candidate}" ]]; then
-      if [[ -t 0 ]]; then
-        read -rp "$(echo -e "${GOLD}Enter custom port for TigerCloud Panel [default: 3000]: ${NC}")" candidate
+      if has_interactive_tty; then
+        prompt_read candidate "$(echo -e "${GOLD}Enter custom port for TigerCloud Panel [default: 3000]: ${NC}")" "3000"
+      else
+        candidate="3000"
       fi
-      candidate="${candidate:-3000}"
     fi
 
     candidate="$(printf '%s' "${candidate}" | tr -d '[:space:]')"
     if ! [[ "${candidate}" =~ ^[0-9]+$ ]] || (( candidate < 1 || candidate > 65535 )); then
       echo -e "${RED}[ERROR] Invalid port '${candidate}'. Enter a number between 1 and 65535.${NC}" >&2
-      if [[ -n "${CLI_PANEL_PORT}" || ! -t 0 ]]; then
+      if [[ -n "${CLI_PANEL_PORT}" ]] || ! has_interactive_tty; then
         exit 1
       fi
       candidate=""
@@ -302,7 +332,7 @@ resolve_panel_port() {
 
     if (( candidate == 1020 || candidate == daemon_port )); then
       echo -e "${RED}[ERROR] Port ${candidate} conflicts with the Node Daemon port (${daemon_port}). Choose a different port.${NC}" >&2
-      if [[ -n "${CLI_PANEL_PORT}" || ! -t 0 ]]; then
+      if [[ -n "${CLI_PANEL_PORT}" ]] || ! has_interactive_tty; then
         exit 1
       fi
       candidate=""
@@ -354,6 +384,12 @@ open_ufw_ports() {
 
 ensure_app_checkout() {
   if [[ -f "${APP_DIR}/package.json" && -f "${APP_DIR}/server.ts" ]]; then
+    INSTALL_DIR="${APP_DIR}"
+    if [[ -d "${APP_DIR}/.git" && "${TIGERCLOUD_SKIP_PULL:-0}" != "1" ]]; then
+      echo -e "${CYAN}[*] Syncing latest TigerCloud updates in ${APP_DIR}...${NC}"
+      git -C "${APP_DIR}" fetch --depth 1 origin main >/dev/null 2>&1 || true
+      git -C "${APP_DIR}" pull --ff-only >/dev/null 2>&1 || true
+    fi
     return 0
   fi
 
@@ -362,9 +398,11 @@ ensure_app_checkout() {
     APP_DIR="${HOME}/.tigercloud/app"
     mkdir -p "$(dirname "${APP_DIR}")"
   fi
+  INSTALL_DIR="${APP_DIR}"
 
   if [[ -d "${APP_DIR}/.git" ]]; then
-    git -C "${APP_DIR}" pull --ff-only || true
+    git -C "${APP_DIR}" fetch --depth 1 origin main >/dev/null 2>&1 || true
+    git -C "${APP_DIR}" pull --ff-only >/dev/null 2>&1 || true
   else
     rm -rf "${APP_DIR}"
     git clone --depth 1 "${REPO_URL}" "${APP_DIR}"
@@ -384,26 +422,26 @@ bootstrap_dependencies() {
 
   if command -v apt-get >/dev/null 2>&1; then
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
-      echo -e "${CYAN}[*] Updating APT package lists and upgrading system packages...${NC}"
+      echo -e "${CYAN}[*] Updating APT package lists & installing core system packages...${NC}"
       run_privileged apt-get update -y || true
-      run_privileged apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || true
-      echo -e "${CYAN}[*] Installing & updating core system dependencies...${NC}"
-      run_privileged apt-get install -y \
-        curl wget ca-certificates gnupg build-essential python3 git sqlite3 \
-        tar gzip unzip openssl openssh-client iproute2 procps psmisc || true
+      run_privileged apt-get install -y --no-install-recommends \
+        curl wget ca-certificates gnupg build-essential python3 python3-setuptools git sqlite3 \
+        tar gzip unzip openssl openssh-client iproute2 procps psmisc || \
+        run_privileged apt-get install -y \
+          curl wget ca-certificates gnupg build-essential python3 git sqlite3 \
+          tar gzip unzip openssl openssh-client iproute2 procps psmisc || true
     else
       echo -e "${GOLD}[!] Non-root environment without sudo — skipping system APT updates.${NC}"
     fi
   elif command -v dnf >/dev/null 2>&1; then
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
-      echo -e "${CYAN}[*] Updating DNF packages and installing dependencies...${NC}"
-      run_privileged dnf update -y || true
+      echo -e "${CYAN}[*] Installing DNF dependencies...${NC}"
       run_privileged dnf install -y curl wget ca-certificates gcc-c++ make python3 git sqlite tar gzip unzip openssl openssh-clients iproute procps-ng psmisc || true
     fi
   elif command -v apk >/dev/null 2>&1; then
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
-      echo -e "${CYAN}[*] Updating Alpine APK packages and installing dependencies...${NC}"
-      run_privileged apk update && run_privileged apk upgrade || true
+      echo -e "${CYAN}[*] Installing Alpine APK dependencies...${NC}"
+      run_privileged apk update || true
       run_privileged apk add --no-cache bash curl wget ca-certificates build-base python3 git sqlite tar gzip unzip openssl openssh-client iproute2 procps psmisc || true
     fi
   fi
@@ -631,11 +669,55 @@ prepare_node_runtime() {
   ulimit -c 0 2>/dev/null || true
 
   if [[ -d "${APP_DIR}/node_modules/better-sqlite3" ]]; then
-    if ! node -e "import('better-sqlite3').then(({default:D})=>{const d=new D(':memory:');d.prepare('SELECT 1').get();d.close();}).catch(()=>process.exit(1))" >/dev/null 2>&1; then
+    if ! node -e "import('better-sqlite3').then(({default:D})=>{const d=new D('/tmp/tc-sqlite-probe.db');d.pragma('journal_mode = DELETE');d.prepare('SELECT 1').get();d.close();}).catch(()=>process.exit(1))" >/dev/null 2>&1; then
       echo -e "${GOLD}[!] Rebuilding better-sqlite3 native addon for Node $(node -v)...${NC}"
       npm rebuild better-sqlite3 --build-from-source || npm rebuild better-sqlite3 || true
     fi
+    rm -f /tmp/tc-sqlite-probe.db /tmp/tc-sqlite-probe.db-wal /tmp/tc-sqlite-probe.db-shm 2>/dev/null || true
   fi
+}
+
+install_and_build_app() {
+  local build_target="${1:-full}"
+  cd "${APP_DIR}"
+  rm -f "${APP_DIR}"/core.[0-9]* 2>/dev/null || true
+  ulimit -c 0 2>/dev/null || true
+
+  local total_ram_mb
+  total_ram_mb="$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || echo 1024)"
+  if ! [[ "${total_ram_mb}" =~ ^[0-9]+$ ]]; then
+    total_ram_mb=1024
+  fi
+  local heap_limit="1536"
+  if (( total_ram_mb < 1800 )); then
+    heap_limit="1024"
+  fi
+
+  export RAYON_NUM_THREADS=2
+  export TOKIO_WORKER_THREADS=2
+  export UV_THREADPOOL_SIZE=2
+  export GOMAXPROCS=2
+  export NODE_OPTIONS="--max-old-space-size=${heap_limit}"
+
+  if [[ "${build_target}" == "full" || ! -d "${APP_DIR}/node_modules" ]]; then
+    npm install --legacy-peer-deps --no-audit --no-fund
+  fi
+  prepare_node_runtime
+
+  if [[ "${build_target}" == "full" ]]; then
+    if ! npm run build; then
+      echo -e "${RED}[ERROR] Build failed (npm run build). Aborting PM2 startup.${NC}"
+      exit 1
+    fi
+    verify_build_artifacts "true"
+  else
+    if ! npm run build:server; then
+      echo -e "${RED}[ERROR] Server build failed (npm run build:server). Aborting PM2 startup.${NC}"
+      exit 1
+    fi
+    verify_build_artifacts "false"
+  fi
+  unset NODE_OPTIONS
 }
 
 # ==============================================================================
@@ -672,9 +754,9 @@ start_nohup_service() {
       set +a
     fi
     if [[ -f "${COMPILED_BIN}" ]]; then
-      nohup env UV_THREADPOOL_SIZE=4 "$@" node "${COMPILED_BIN}" >>"${LOG_FILE}" 2>&1 &
+      nohup env UV_THREADPOOL_SIZE=2 SQLITE_JOURNAL_MODE=DELETE NODE_OPTIONS=--max-old-space-size=768 "$@" node "${COMPILED_BIN}" >>"${LOG_FILE}" 2>&1 &
     else
-      nohup env UV_THREADPOOL_SIZE=4 "$@" "${TSX_BIN}" server.ts >>"${LOG_FILE}" 2>&1 &
+      nohup env UV_THREADPOOL_SIZE=2 SQLITE_JOURNAL_MODE=DELETE NODE_OPTIONS=--max-old-space-size=768 "$@" "${TSX_BIN}" server.ts >>"${LOG_FILE}" 2>&1 &
     fi
     echo $! > "${PID_FILE}"
   )
@@ -693,6 +775,7 @@ start_managed_service() {
   mkdir -p "${RUN_DIR}"
   local PID_FILE="${RUN_DIR}/${PROC_NAME}.pid"
   local LOG_FILE="${RUN_DIR}/${PROC_NAME}.log"
+  local PM2_START_LOG="${RUN_DIR}/${PROC_NAME}.pm2-start.log"
   local COMPILED_BIN="${APP_DIR}/dist/server/server.mjs"
   local TSX_BIN="${APP_DIR}/node_modules/.bin/tsx"
 
@@ -714,54 +797,81 @@ start_managed_service() {
   if command -v pm2 >/dev/null 2>&1; then
     echo -e "${CYAN}[*] Starting ${PROC_NAME} with PM2...${NC}"
     pm2 delete "${PROC_NAME}" >/dev/null 2>&1 || true
+    : > "${PM2_START_LOG}"
 
     local PM2_OK=false
-    local ECOSYSTEM_FILE=""
-    if [[ -f "${APP_DIR}/ecosystem.config.cjs" ]]; then
-      ECOSYSTEM_FILE="${APP_DIR}/ecosystem.config.cjs"
-    elif [[ -f "${APP_DIR}/ecosystem.config.js" ]]; then
-      ECOSYSTEM_FILE="${APP_DIR}/ecosystem.config.js"
+    local ECOSYSTEM_CANDIDATES=()
+    if [[ -f "${INSTALL_DIR}/ecosystem.config.js" ]]; then
+      ECOSYSTEM_CANDIDATES+=("${INSTALL_DIR}/ecosystem.config.js")
+    fi
+    if [[ -f "${INSTALL_DIR}/ecosystem.config.cjs" ]]; then
+      ECOSYSTEM_CANDIDATES+=("${INSTALL_DIR}/ecosystem.config.cjs")
     fi
 
-    if [[ -n "${ECOSYSTEM_FILE}" ]]; then
-      if env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${ECOSYSTEM_FILE}" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
+    local eco_file
+    for eco_file in "${ECOSYSTEM_CANDIDATES[@]}"; do
+      if (cd "${INSTALL_DIR}" && env UV_THREADPOOL_SIZE=2 SQLITE_JOURNAL_MODE=DELETE NODE_OPTIONS=--max-old-space-size=768 "$@" pm2 start "${eco_file}" --only "${PROC_NAME}" --update-env) >>"${PM2_START_LOG}" 2>&1; then
         PM2_OK=true
+        break
       fi
-    fi
+    done
 
     if [[ "${PM2_OK}" != "true" ]]; then
       if [[ -f "${COMPILED_BIN}" ]]; then
-        if env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${COMPILED_BIN}" \
+        if (cd "${INSTALL_DIR}" && env UV_THREADPOOL_SIZE=2 SQLITE_JOURNAL_MODE=DELETE NODE_OPTIONS=--max-old-space-size=768 "$@" pm2 start "${COMPILED_BIN}" \
           --name "${PROC_NAME}" \
-          --cwd "${APP_DIR}" \
+          --cwd "${INSTALL_DIR}" \
           --interpreter node \
-          --restart-delay 3000 \
-          --update-env >/dev/null 2>&1; then
+          --max-restarts 10 \
+          --min-uptime 10s \
+          --restart-delay 5000 \
+          --update-env) >>"${PM2_START_LOG}" 2>&1; then
           PM2_OK=true
         fi
-      elif env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${TSX_BIN}" \
+      elif (cd "${INSTALL_DIR}" && env UV_THREADPOOL_SIZE=2 SQLITE_JOURNAL_MODE=DELETE NODE_OPTIONS=--max-old-space-size=768 "$@" pm2 start "${TSX_BIN}" \
         --name "${PROC_NAME}" \
-        --cwd "${APP_DIR}" \
+        --cwd "${INSTALL_DIR}" \
         --interpreter none \
-        --restart-delay 3000 \
+        --max-restarts 10 \
+        --min-uptime 10s \
+        --restart-delay 5000 \
         --update-env \
-        -- server.ts >/dev/null 2>&1; then
+        -- server.ts) >>"${PM2_START_LOG}" 2>&1; then
         PM2_OK=true
       fi
     fi
 
     if [[ "${PM2_OK}" == "true" ]]; then
       pm2 save >/dev/null 2>&1 || true
-      echo -e "${GREEN}[+] ${PROC_NAME} launched under PM2 (logs: pm2 logs ${PROC_NAME}).${NC}"
+      if command -v timeout >/dev/null 2>&1; then
+        if has_systemd; then
+          timeout 10 run_privileged env PATH="$PATH" pm2 startup systemd -u "${USER:-root}" --hp "${HOME:-/root}" >/dev/null 2>&1 || \
+            timeout 10 pm2 startup >/dev/null 2>&1 || true
+        else
+          timeout 10 pm2 startup >/dev/null 2>&1 || true
+        fi
+      else
+        pm2 startup >/dev/null 2>&1 || true
+      fi
+      echo -e "${GREEN}[+] ${PROC_NAME} launched under PM2 (cwd: ${INSTALL_DIR} · logs: pm2 logs ${PROC_NAME}).${NC}"
       return 0
     fi
 
-    echo -e "${GOLD}[!] PM2 failed in this container environment — switching to nohup background supervisor...${NC}"
+    echo -e "${GOLD}[!] PM2 start warning (${PM2_START_LOG}):${NC}"
+    tail -n 10 "${PM2_START_LOG}" 2>/dev/null || true
+    echo -e "${GOLD}[!] Switching to nohup background supervisor...${NC}"
   else
     echo -e "${GOLD}[!] PM2 unavailable — starting ${PROC_NAME} via nohup background supervisor...${NC}"
   fi
 
   start_nohup_service "${PROC_NAME}" "${ENV_FILE}" "$@"
+}
+
+check_http_200() {
+  local url="$1"
+  local code
+  code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 2 "${url}" 2>/dev/null || echo "000")"
+  [[ "${code}" == "200" ]]
 }
 
 verify_or_fallback_service() {
@@ -770,34 +880,33 @@ verify_or_fallback_service() {
   local HEALTH_URL="$3"
   shift 3
 
-  echo -e "${CYAN}[*] Waiting 5s to verify ${PROC_NAME} stability...${NC}"
-  sleep 5
+  echo -e "${CYAN}[*] Polling ${HEALTH_URL} every 2s (up to 30s) for ${PROC_NAME}...${NC}"
+
+  local attempts=0
+  local HEALTH_OK=false
+  while (( attempts < 15 )); do
+    if check_http_200 "${HEALTH_URL}"; then
+      HEALTH_OK=true
+      break
+    fi
+    sleep 2
+    attempts=$((attempts + 1))
+  done
 
   local PM2_STATUS_LINE=""
   if command -v pm2 >/dev/null 2>&1; then
     pm2 status || true
-    PM2_STATUS_LINE="$(pm2 jlist 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const arr=JSON.parse(d);const p=arr.find(x=>x.name===process.argv[1]);console.log(p?.pm2_env?.status||'missing');}catch{console.log('unknown');}})" "${PROC_NAME}" 2>/dev/null || echo "unknown")"
+    PM2_STATUS_LINE="$(pm2 jlist 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const idx=d.indexOf('[');const arr=JSON.parse(idx>=0?d.slice(idx):d);const p=arr.find(x=>x.name===process.argv[1]);console.log(p?.pm2_env?.status||'missing');}catch{console.log('unknown');}})" "${PROC_NAME}" 2>/dev/null || echo "unknown")"
   fi
 
-  local attempts=0
-  local HEALTH_OK=false
-  while (( attempts < 5 )); do
-    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
-      HEALTH_OK=true
-      break
-    fi
-    sleep 1
-    attempts=$((attempts + 1))
-  done
-
-  if [[ "${HEALTH_OK}" == "true" && ( "${PM2_STATUS_LINE}" == "online" || "${PM2_STATUS_LINE}" == "" ) ]]; then
-    echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} passed health check (${HEALTH_URL})${NC}"
+  if [[ "${HEALTH_OK}" == "true" && ( "${PM2_STATUS_LINE}" == "online" || "${PM2_STATUS_LINE}" == "" || "${PM2_STATUS_LINE}" == "unknown" ) ]]; then
+    echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} returned HTTP 200 (${HEALTH_URL})${NC}"
     return 0
   fi
 
-  echo -e "${RED}[!] ${PROC_NAME} exited or failed health check under PM2 (status: ${PM2_STATUS_LINE:-unavailable}). Last 20 log lines:${NC}"
+  echo -e "${RED}[!] ${PROC_NAME} failed to return HTTP 200 within 30s (PM2 status: ${PM2_STATUS_LINE:-unavailable}). Last 30 log lines:${NC}"
   if command -v pm2 >/dev/null 2>&1; then
-    pm2 logs "${PROC_NAME}" --nostream --lines 20 2>/dev/null || true
+    pm2 logs "${PROC_NAME}" --nostream --lines 30 2>/dev/null || true
     pm2 delete "${PROC_NAME}" >/dev/null 2>&1 || true
     pm2 save >/dev/null 2>&1 || true
   fi
@@ -807,17 +916,17 @@ verify_or_fallback_service() {
   start_nohup_service "${PROC_NAME}" "${ENV_FILE}" "$@"
 
   local fallback_attempts=0
-  while (( fallback_attempts < 8 )); do
-    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
-      echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} recovered cleanly (${HEALTH_URL})${NC}"
+  while (( fallback_attempts < 15 )); do
+    if check_http_200 "${HEALTH_URL}"; then
+      echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} recovered cleanly and returned HTTP 200 (${HEALTH_URL})${NC}"
       return 0
     fi
-    sleep 1
+    sleep 2
     fallback_attempts=$((fallback_attempts + 1))
   done
 
-  echo -e "${RED}[ERROR] ${PROC_NAME} failed to bind ${HEALTH_URL}. Recent logs:${NC}"
-  tail -n 20 "${RUN_DIR}/${PROC_NAME}.log" 2>/dev/null || true
+  echo -e "${RED}[ERROR] ${PROC_NAME} failed to bind ${HEALTH_URL} after 30s. Recent logs:${NC}"
+  tail -n 30 "${RUN_DIR}/${PROC_NAME}.log" 2>/dev/null || true
   return 1
 }
 
@@ -848,7 +957,7 @@ install_all_in_one() {
   VPS_IP="$(detect_public_ip)"
   local RAM_MB DISK_MB CPU_CORES
   RAM_MB="$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || echo 0)"
-  DISK_MB="$(df -m / 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)"
+  DISK_MB="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)"
   CPU_CORES="$(nproc 2>/dev/null || echo 1)"
 
   local NODE_SLUG
@@ -878,13 +987,13 @@ install_all_in_one() {
   local ENABLE_SSL="n"
   local SSL_EMAIL=""
 
-  if [[ -z "${CLI_MODE}" && -t 0 ]]; then
+  if [[ -z "${CLI_MODE}" ]] && has_interactive_tty; then
     echo ""
-    read -rp "$(echo -e "${GOLD}Enter Panel Domain (or press Enter to use ${VPS_IP}:${PANEL_PORT}): ${NC}")" PANEL_DOMAIN
+    prompt_read PANEL_DOMAIN "$(echo -e "${GOLD}Enter Panel Domain (or press Enter to use ${VPS_IP}:${PANEL_PORT}): ${NC}")" ""
     if [[ -n "${PANEL_DOMAIN}" ]]; then
-      read -rp "$(echo -e "${GOLD}Configure free Let's Encrypt SSL with Certbot? (y/N): ${NC}")" ENABLE_SSL
+      prompt_read ENABLE_SSL "$(echo -e "${GOLD}Configure free Let's Encrypt SSL with Certbot? (y/N): ${NC}")" "n"
       if [[ "${ENABLE_SSL,,}" == "y" ]]; then
-        read -rp "$(echo -e "${GOLD}Enter email for Let's Encrypt SSL: ${NC}")" SSL_EMAIL
+        prompt_read SSL_EMAIL "$(echo -e "${GOLD}Enter email for Let's Encrypt SSL: ${NC}")" ""
       fi
     fi
   fi
@@ -902,20 +1011,14 @@ install_all_in_one() {
   fi
 
   echo -e "${CYAN}[*] Installing dependencies & building TigerCloud Panel frontend + server...${NC}"
-  cd "${APP_DIR}"
-  npm install --legacy-peer-deps
-  prepare_node_runtime
-  if ! npm run build; then
-    echo -e "${RED}[ERROR] Build failed (npm run build). Aborting PM2 startup.${NC}"
-    exit 1
-  fi
-  verify_build_artifacts "true"
+  install_and_build_app "full"
 
   local EXISTING_JWT=""
   local EXISTING_NODE_TOKEN=""
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
     EXISTING_JWT="$(grep '^JWT_SECRET=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
-  else
+  fi
+  if [[ -z "${EXISTING_JWT}" ]]; then
     EXISTING_JWT="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
   fi
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^NODE_TOKEN=' "${APP_DIR}/.env"; then
@@ -937,14 +1040,17 @@ install_all_in_one() {
     echo "MODE=panel"
     echo "NODE_ENV=production"
     echo "PORT=${PANEL_PORT}"
-    echo "NODE_SLUG=\"${NODE_SLUG}\""
     echo "DAEMON_PORT=${FINAL_PORT}"
+    echo "JWT_SECRET=\"${EXISTING_JWT}\""
+    echo "PANEL_URL=\"http://${VPS_IP}:${PANEL_PORT}\""
+    echo "APP_URL=\"${APP_URL_VAL}\""
+    echo "SQLITE_JOURNAL_MODE=DELETE"
+    echo "UV_THREADPOOL_SIZE=2"
+    echo "NODE_SLUG=\"${NODE_SLUG}\""
     echo "AUTO_LOCAL_NODE=true"
     echo "LOCAL_DAEMON_EXTERNAL=true"
     echo "VPS_IP=\"${VPS_IP}\""
     echo "PRIMARY_NODE_NAME=\"Primary-VPS-Node\""
-    echo "APP_URL=\"${APP_URL_VAL}\""
-    echo "JWT_SECRET=\"${EXISTING_JWT}\""
     echo "NODE_TOKEN=\"${EXISTING_NODE_TOKEN}\""
     echo "DATABASE_PATH=\"${APP_DIR}/data/tigercloud.sqlite\""
     echo "DATA_ROOT=\"${APP_DIR}/data\""
@@ -952,8 +1058,8 @@ install_all_in_one() {
     echo "BACKUPS_DIR=\"${APP_DIR}/data/backups\""
     echo "VOLUMES_DIR=\"${VOLUMES_DIR}\""
     echo "DOCKER_SOCKET=\"/var/run/docker.sock\""
-  } > "${APP_DIR}/.env"
-  chmod 600 "${APP_DIR}/.env"
+  } > "${INSTALL_DIR}/.env"
+  chmod 600 "${INSTALL_DIR}/.env"
 
   {
     echo "MODE=daemon"
@@ -990,16 +1096,18 @@ install_all_in_one() {
     "NODE_TOKEN=${EXISTING_NODE_TOKEN}"
     "VPS_IP=${VPS_IP}"
     "DAEMON_PORT=${FINAL_PORT}"
+    "PANEL_URL=http://${VPS_IP}:${PANEL_PORT}"
     "DATA_ROOT=${APP_DIR}/data"
     "SERVERS_DIR=${VOLUMES_DIR}"
     "BACKUPS_DIR=${APP_DIR}/data/backups"
     "VOLUMES_DIR=${VOLUMES_DIR}"
   )
 
-  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" "${PANEL_ENV_ARGS[@]}"
+  start_managed_service "tigercloud-panel" "${INSTALL_DIR}/.env" "${PANEL_ENV_ARGS[@]}"
 
   echo -e "${CYAN}[*] Verifying TigerCloud Panel (Port ${PANEL_PORT}) startup...${NC}"
-  verify_or_fallback_service "tigercloud-panel" "${APP_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ENV_ARGS[@]}"
+  verify_or_fallback_service "tigercloud-panel" "${INSTALL_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ENV_ARGS[@]}"
+  echo -e "${GREEN}✅ TigerCloud Panel is LIVE at http://${VPS_IP}:${PANEL_PORT}${NC}"
 
   local DAEMON_ENV_ARGS=(
     "MODE=daemon"
@@ -1017,16 +1125,32 @@ install_all_in_one() {
 
   start_managed_service "${DAEMON_PROC_NAME}" "${NODE_ENV_FILE}" "${DAEMON_ENV_ARGS[@]}"
 
-  echo -e "${CYAN}[*] Verifying ${DAEMON_PROC_NAME} (Port ${FINAL_PORT}) startup & handshake...${NC}"
+  echo -e "${CYAN}[*] Verifying ${DAEMON_PROC_NAME} (Port ${FINAL_PORT}) startup & Panel registration...${NC}"
   verify_or_fallback_service "${DAEMON_PROC_NAME}" "${NODE_ENV_FILE}" "http://127.0.0.1:${FINAL_PORT}/health" "${DAEMON_ENV_ARGS[@]}"
+
+  # Confirm the local node daemon has completed WebSocket registration with the Panel
+  local node_wait=0
+  local NODE_CONNECTED=0
+  while (( node_wait < 8 )); do
+    NODE_CONNECTED="$(curl -fsS --max-time 2 "http://127.0.0.1:${PANEL_PORT}/api/health" 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const j=JSON.parse(d);console.log(Number(j.connectedNodes)||0);}catch{console.log(0);}})" 2>/dev/null || echo 0)"
+    if (( NODE_CONNECTED >= 1 )); then
+      break
+    fi
+    sleep 2
+    node_wait=$((node_wait + 1))
+  done
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "${GREEN}  TigerCloud Panel + Primary Local Node Installed & ONLINE!${NC}"
+  echo -e "${GREEN}  ✅ TigerCloud Panel is LIVE at http://${VPS_IP}:${PANEL_PORT}${NC}"
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC} (${APP_URL_VAL})"
   echo -e "  Panel Port  : ${CYAN}Port ${PANEL_PORT}${NC} (Bound to 0.0.0.0:${PANEL_PORT})"
-  echo -e "  Node #1     : ${GREEN}Primary-VPS-Node ONLINE${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk)"
+  if (( NODE_CONNECTED >= 1 )); then
+    echo -e "  Node #1     : ${GREEN}Primary-VPS-Node ONLINE${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk · Connected)"
+  else
+    echo -e "  Node #1     : ${GOLD}Primary-VPS-Node RUNNING${NC} (${CPU_CORES} vCPU · ${RAM_MB} MB RAM · ${DISK_MB} MB Disk · Handshaking)"
+  fi
   echo -e "  Daemon Port : ${CYAN}Port ${FINAL_PORT}${NC} (${DAEMON_PROC_NAME} · PM2/nohup supervised)"
   echo -e "  Node Config : ${CYAN}${NODE_ENV_FILE}${NC}"
   echo -e "  Volumes Dir : ${CYAN}${VOLUMES_DIR}${NC}"
@@ -1054,32 +1178,26 @@ install_panel_only() {
   local ENABLE_SSL="n"
   local SSL_EMAIL=""
 
-  if [[ -z "${PANEL_DOMAIN}" && -t 0 ]]; then
-    read -rp "$(echo -e "${GOLD}Enter Panel Domain or press Enter to use ${VPS_IP}:${PANEL_PORT}: ${NC}")" PANEL_DOMAIN
+  if [[ -z "${PANEL_DOMAIN}" ]] && has_interactive_tty; then
+    prompt_read PANEL_DOMAIN "$(echo -e "${GOLD}Enter Panel Domain or press Enter to use ${VPS_IP}:${PANEL_PORT}: ${NC}")" ""
   fi
   PANEL_DOMAIN="${PANEL_DOMAIN:-_}"
 
-  if [[ "${PANEL_DOMAIN}" != "_" && -t 0 ]]; then
-    read -rp "$(echo -e "${GOLD}Configure free Let's Encrypt SSL with Certbot? (y/N): ${NC}")" ENABLE_SSL
+  if [[ "${PANEL_DOMAIN}" != "_" ]] && has_interactive_tty; then
+    prompt_read ENABLE_SSL "$(echo -e "${GOLD}Configure free Let's Encrypt SSL with Certbot? (y/N): ${NC}")" "n"
     if [[ "${ENABLE_SSL,,}" == "y" ]]; then
-      read -rp "$(echo -e "${GOLD}Enter email address for Let's Encrypt SSL notifications: ${NC}")" SSL_EMAIL
+      prompt_read SSL_EMAIL "$(echo -e "${GOLD}Enter email address for Let's Encrypt SSL notifications: ${NC}")" ""
     fi
   fi
 
   echo -e "${CYAN}[*] Installing Panel dependencies & building production frontend + server...${NC}"
-  cd "${APP_DIR}"
-  npm install --legacy-peer-deps
-  prepare_node_runtime
-  if ! npm run build; then
-    echo -e "${RED}[ERROR] Build failed (npm run build). Aborting PM2 startup.${NC}"
-    exit 1
-  fi
-  verify_build_artifacts "true"
+  install_and_build_app "full"
 
   local EXISTING_JWT=""
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
     EXISTING_JWT="$(grep '^JWT_SECRET=' "${APP_DIR}/.env" | cut -d'=' -f2- | tr -d '"')"
-  else
+  fi
+  if [[ -z "${EXISTING_JWT}" ]]; then
     EXISTING_JWT="$(openssl rand -hex 32 2>/dev/null || node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
   fi
 
@@ -1090,18 +1208,23 @@ install_panel_only() {
   local APP_URL_VAL="${SCHEME}://${PANEL_DOMAIN}"
   [[ "${PANEL_DOMAIN}" == "_" ]] && APP_URL_VAL="http://${VPS_IP}:${PANEL_PORT}"
 
-  mkdir -p "${APP_DIR}/data"
-  cat > "${APP_DIR}/.env" <<EOF
+  mkdir -p "${INSTALL_DIR}/data"
+  cat > "${INSTALL_DIR}/.env" <<EOF
 MODE=panel
 NODE_ENV=production
 PORT=${PANEL_PORT}
+DAEMON_PORT=1020
+JWT_SECRET="${EXISTING_JWT}"
+PANEL_URL="http://${VPS_IP}:${PANEL_PORT}"
+APP_URL="${APP_URL_VAL}"
+SQLITE_JOURNAL_MODE=DELETE
+UV_THREADPOOL_SIZE=2
 AUTO_LOCAL_NODE=false
 VPS_IP="${VPS_IP}"
-APP_URL="${APP_URL_VAL}"
-JWT_SECRET="${EXISTING_JWT}"
-DATABASE_PATH="${APP_DIR}/data/tigercloud.sqlite"
+DATABASE_PATH="${INSTALL_DIR}/data/tigercloud.sqlite"
+DATA_ROOT="${INSTALL_DIR}/data"
 EOF
-  chmod 600 "${APP_DIR}/.env"
+  chmod 600 "${INSTALL_DIR}/.env"
 
   if [[ "${PANEL_DOMAIN}" != "_" ]]; then
     configure_nginx_optional "${PANEL_DOMAIN}" "${ENABLE_SSL}" "${SSL_EMAIL}" "${PANEL_PORT}"
@@ -1110,6 +1233,7 @@ EOF
 
   if command -v pm2 >/dev/null 2>&1; then
     pm2 delete tigercloud-panel >/dev/null 2>&1 || true
+    pm2 delete tigercloud-daemon-node-1 >/dev/null 2>&1 || true
   fi
   free_port "${PANEL_PORT}"
 
@@ -1117,15 +1241,17 @@ EOF
     "MODE=panel"
     "NODE_ENV=production"
     "PORT=${PANEL_PORT}"
+    "DAEMON_PORT=1020"
+    "PANEL_URL=http://${VPS_IP}:${PANEL_PORT}"
     "AUTO_LOCAL_NODE=false"
   )
 
-  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" "${PANEL_ONLY_ARGS[@]}"
-  verify_or_fallback_service "tigercloud-panel" "${APP_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ONLY_ARGS[@]}"
+  start_managed_service "tigercloud-panel" "${INSTALL_DIR}/.env" "${PANEL_ONLY_ARGS[@]}"
+  verify_or_fallback_service "tigercloud-panel" "${INSTALL_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ONLY_ARGS[@]}"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
-  echo -e "${GREEN}  TigerCloud Panel (Panel Only) Installed & Running!${NC}"
+  echo -e "${GREEN}  ✅ TigerCloud Panel is LIVE at http://${VPS_IP}:${PANEL_PORT}${NC}"
   echo -e "${GREEN}==============================================================${NC}"
   echo -e "  Panel URL   : ${CYAN}http://${VPS_IP}:${PANEL_PORT}${NC} (${APP_URL_VAL})"
   echo -e "  Panel Port  : ${CYAN}Port ${PANEL_PORT}${NC} (Bound to 0.0.0.0:${PANEL_PORT})"
@@ -1152,13 +1278,13 @@ install_daemon() {
   local NODES_DIR
   NODES_DIR="$(resolve_writable_dir "${NODES_ENV_BASE}" "${APP_DIR}/data/nodes")"
 
-  if [[ -z "${INPUT_PANEL_URL}" ]]; then
+  if [[ -z "${INPUT_PANEL_URL}" ]] && has_interactive_tty; then
     echo ""
-    read -rp "$(echo -e "${GOLD}Enter Panel URL (e.g., https://panel.tigercloud.in): ${NC}")" INPUT_PANEL_URL
+    prompt_read INPUT_PANEL_URL "$(echo -e "${GOLD}Enter Panel URL (e.g., https://panel.tigercloud.in): ${NC}")" ""
   fi
 
-  if [[ -z "${INPUT_NODE_TOKEN}" ]]; then
-    read -rp "$(echo -e "${GOLD}Enter Node Token (tc_node_...): ${NC}")" INPUT_NODE_TOKEN
+  if [[ -z "${INPUT_NODE_TOKEN}" ]] && has_interactive_tty; then
+    prompt_read INPUT_NODE_TOKEN "$(echo -e "${GOLD}Enter Node Token (tc_node_...): ${NC}")" ""
   fi
 
   if [[ -z "${INPUT_NODE_NAME}" ]]; then
@@ -1178,6 +1304,21 @@ install_daemon() {
     exit 1
   fi
 
+  local PM2_PROC_NAME="tigercloud-daemon-${NODE_SLUG}"
+  # Stop prior instance of this same node slug before probing ports so reinstalls reuse the same port cleanly
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 delete "${PM2_PROC_NAME}" >/dev/null 2>&1 || true
+  fi
+  if [[ -f "${RUN_DIR}/${PM2_PROC_NAME}.pid" ]]; then
+    local OLD_DAEMON_PID
+    OLD_DAEMON_PID="$(cat "${RUN_DIR}/${PM2_PROC_NAME}.pid" 2>/dev/null || true)"
+    if [[ -n "${OLD_DAEMON_PID}" ]] && kill -0 "${OLD_DAEMON_PID}" 2>/dev/null; then
+      kill "${OLD_DAEMON_PID}" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "${RUN_DIR}/${PM2_PROC_NAME}.pid"
+  fi
+
   # Auto-increment Daemon port if requested port is already in use by another Daemon on this machine
   local REQUESTED_PORT="${INPUT_DAEMON_PORT:-1020}"
   local FINAL_PORT
@@ -1189,7 +1330,6 @@ install_daemon() {
   local NODE_ENV_FILE="${NODES_DIR}/${NODE_SLUG}.env"
   local NODE_VOLUMES_DIR
   NODE_VOLUMES_DIR="$(resolve_writable_dir "${VOLUMES_BASE}/${NODE_SLUG}" "${APP_DIR}/data/volumes/${NODE_SLUG}")"
-  local PM2_PROC_NAME="tigercloud-daemon-${NODE_SLUG}"
 
   echo -e "${BLUE}==============================================================${NC}"
   echo -e "${CYAN}  EXTERNAL NODE DAEMON: ${PM2_PROC_NAME} (Port ${FINAL_PORT})${NC}"
@@ -1214,16 +1354,7 @@ install_daemon() {
   open_ufw_ports "${FINAL_PORT}/tcp" "25565:25600/tcp" "25565:25600/udp"
 
   echo -e "${CYAN}[*] Installing & compiling Daemon runtime...${NC}"
-  cd "${APP_DIR}"
-  if [[ ! -d "${APP_DIR}/node_modules" ]]; then
-    npm install --legacy-peer-deps
-  fi
-  prepare_node_runtime
-  if ! npm run build:server; then
-    echo -e "${RED}[ERROR] Server build failed (npm run build:server). Aborting PM2 startup.${NC}"
-    exit 1
-  fi
-  verify_build_artifacts "false"
+  install_and_build_app "server-only"
 
   if command -v pm2 >/dev/null 2>&1; then
     pm2 delete "${PM2_PROC_NAME}" >/dev/null 2>&1 || true
@@ -1351,7 +1482,22 @@ install_docker_compose() {
   run_privileged ${COMPOSE_CMD} up -d --build
 
   echo -e "${CYAN}[*] Waiting for TigerCloud Panel container healthcheck on port ${PANEL_PORT}...${NC}"
-  sleep 4
+  local dc_attempts=0
+  local dc_healthy=false
+  while (( dc_attempts < 30 )); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PANEL_PORT}/api/health" >/dev/null 2>&1; then
+      dc_healthy=true
+      break
+    fi
+    sleep 1
+    dc_attempts=$((dc_attempts + 1))
+  done
+  if [[ "${dc_healthy}" != "true" ]]; then
+    echo -e "${RED}[ERROR] Docker container failed to answer http://127.0.0.1:${PANEL_PORT}/api/health. Recent container logs:${NC}"
+    run_privileged ${COMPOSE_CMD} logs --tail=30 || true
+    exit 1
+  fi
+  echo -e "${GREEN}✅ ONLINE — Container health check passed on http://127.0.0.1:${PANEL_PORT}/api/health${NC}"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
@@ -1417,6 +1563,13 @@ show_status() {
 }
 
 main_menu() {
+  if ! has_interactive_tty; then
+    echo -e "${GOLD}[!] Non-interactive shell detected — running All-in-One Panel + Local Node installer automatically...${NC}"
+    install_all_in_one
+    return 0
+  fi
+
+  local _pause=""
   while true; do
     print_banner
     echo -e "  ${CYAN}1)${NC} Install ${GOLD}Panel + Local Node (All-in-One)${NC}  (PM2 + Docker · Ports 3000 & 1020)"
@@ -1427,15 +1580,16 @@ main_menu() {
     echo -e "  ${CYAN}6)${NC} Check Service Status"
     echo -e "  ${CYAN}0)${NC} Exit"
     echo ""
-    read -rp "$(echo -e "${GOLD}Select an option [0-6]: ${NC}")" CHOICE
+    local CHOICE=""
+    prompt_read CHOICE "$(echo -e "${GOLD}Select an option [0-6]: ${NC}")" ""
 
     case "${CHOICE}" in
-      1) install_all_in_one; read -rp "Press Enter to return to menu..." _ ;;
-      2) install_daemon; read -rp "Press Enter to return to menu..." _ ;;
-      3) install_panel_only; read -rp "Press Enter to return to menu..." _ ;;
-      4) install_docker_compose; read -rp "Press Enter to return to menu..." _ ;;
-      5) install_playit_agent; read -rp "Press Enter to return to menu..." _ ;;
-      6) show_status; read -rp "Press Enter to return to menu..." _ ;;
+      1) install_all_in_one; prompt_read _pause "Press Enter to return to menu..." "" ;;
+      2) install_daemon; prompt_read _pause "Press Enter to return to menu..." "" ;;
+      3) install_panel_only; prompt_read _pause "Press Enter to return to menu..." "" ;;
+      4) install_docker_compose; prompt_read _pause "Press Enter to return to menu..." "" ;;
+      5) install_playit_agent; prompt_read _pause "Press Enter to return to menu..." "" ;;
+      6) show_status; prompt_read _pause "Press Enter to return to menu..." "" ;;
       0) echo -e "${CYAN}Goodbye!${NC}"; exit 0 ;;
       *) echo -e "${RED}Invalid selection. Choose 0–6.${NC}"; sleep 1 ;;
     esac

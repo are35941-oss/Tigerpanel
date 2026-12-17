@@ -131,14 +131,30 @@ export class ServerRuntimeManager {
   public panelCloudflared = new CloudflaredManager('Panel');
   private localDaemonHandles = new Map<number, DaemonAgentHandle>();
   private panelListenPort = 3000;
+  private appRoot: string;
 
-  constructor(jwtSecret: string) {
+  constructor(jwtSecret: string, appRoot = process.cwd()) {
     this.jwtSecret = jwtSecret;
+    this.appRoot = appRoot;
     this.probeDockerDaemon();
     this.hydrateFromDb();
-    const savedPanelCfToken = getPanelSetting('panel_cloudflared_token');
-    if (savedPanelCfToken) {
-      this.panelCloudflared.start(savedPanelCfToken);
+    try {
+      const savedPanelCfToken = getPanelSetting('panel_cloudflared_token');
+      if (savedPanelCfToken) {
+        this.panelCloudflared.start(savedPanelCfToken);
+      }
+    } catch (err) {
+      console.warn('[TigerCloud Panel] Saved cloudflared token check warning:', err);
+    }
+  }
+
+  private safeWsSend(sock: WebSocket | null | undefined, payload: unknown): boolean {
+    if (!sock || sock.readyState !== WebSocket.OPEN) return false;
+    try {
+      sock.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -270,7 +286,7 @@ export class ServerRuntimeManager {
   }
 
   private persistLocalNodeEnv(nodeToken: string, daemonPort: number, vpsIp: string, forceWrite: boolean) {
-    const localEnvPath = path.resolve(process.cwd(), '.env');
+    const localEnvPath = path.resolve(this.appRoot, '.env');
     const shouldWriteLocal = forceWrite || fs.existsSync(localEnvPath);
     if (shouldWriteLocal) {
       upsertEnvFileVars(localEnvPath, {
@@ -501,14 +517,11 @@ export class ServerRuntimeManager {
 
   public pushNodeCloudflaredUpdate(nodeId: number, token: string): boolean {
     const d = this.connectedDaemons.get(nodeId);
-    if (!d || d.socket.readyState !== WebSocket.OPEN) return false;
-    d.socket.send(
-      JSON.stringify({
-        type: 'cloudflared_update',
-        token: token.trim(),
-      })
-    );
-    return true;
+    if (!d) return false;
+    return this.safeWsSend(d.socket, {
+      type: 'cloudflared_update',
+      token: token.trim(),
+    });
   }
 
   public isNodeConnected(nodeId: number): boolean {
@@ -640,8 +653,15 @@ export class ServerRuntimeManager {
   public attachWebSocket(httpServer: HttpServer) {
     this.consoleWss = new WebSocketServer({ noServer: true });
     this.daemonWss = new WebSocketServer({ noServer: true });
+    this.consoleWss.on('error', (err) => {
+      console.warn('[TigerCloud Panel] Console WebSocket server warning:', err.message);
+    });
+    this.daemonWss.on('error', (err) => {
+      console.warn('[TigerCloud Panel] Daemon WebSocket server warning:', err.message);
+    });
 
     httpServer.on('upgrade', (request: IncomingMessage, socket, head) => {
+      socket.on('error', () => {});
       const pathname = (request.url ?? '').split('?')[0];
       if (pathname === '/ws/console' || /^\/ws\/console\/\d+$/.test(pathname)) {
         this.consoleWss!.handleUpgrade(request, socket, head, (ws) => {
@@ -658,6 +678,7 @@ export class ServerRuntimeManager {
 
     // 1. Browser Client Console WebSockets (/ws/console/:serverId)
     this.consoleWss.on('connection', (ws: AuthedSocket, request: IncomingMessage) => {
+      ws.on('error', () => {});
       ws.isAuthenticated = false;
       const pathname = (request.url ?? '').split('?')[0];
       const pathMatch = pathname.match(/^\/ws\/console\/(\d+)$/);
@@ -665,7 +686,7 @@ export class ServerRuntimeManager {
 
       const authTimeout = setTimeout(() => {
         if (!ws.isAuthenticated && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Authentication timeout.' }));
+          this.safeWsSend(ws, { type: 'error', message: 'Authentication timeout.' });
           ws.close(4001, 'Auth timeout');
         }
       }, 10_000);
@@ -681,7 +702,7 @@ export class ServerRuntimeManager {
           }
 
           if (!ws.isAuthenticated || !ws.serverId || !ws.userId || !ws.userRole) {
-            ws.send(JSON.stringify({ type: 'error', message: 'Not authenticated.' }));
+            this.safeWsSend(ws, { type: 'error', message: 'Not authenticated.' });
             return;
           }
 
@@ -690,21 +711,19 @@ export class ServerRuntimeManager {
 
           if (msg.type === 'power' && typeof msg.signal === 'string') {
             if (!hasServerPermission({ id: ws.userId, role: ws.userRole }, srv.owner_id, ws.permissions ?? null, 'power.control')) {
-              ws.send(JSON.stringify({ type: 'error', message: 'Missing power.control permission.' }));
+              this.safeWsSend(ws, { type: 'error', message: 'Missing power.control permission.' });
               return;
             }
             this.triggerPowerAction(ws.serverId, msg.signal as 'start' | 'stop' | 'restart' | 'kill');
           } else if (msg.type === 'command' && typeof msg.command === 'string') {
             if (!hasServerPermission({ id: ws.userId, role: ws.userRole }, srv.owner_id, ws.permissions ?? null, 'console.write')) {
-              ws.send(JSON.stringify({ type: 'error', message: 'Missing console.write permission.' }));
+              this.safeWsSend(ws, { type: 'error', message: 'Missing console.write permission.' });
               return;
             }
             this.executeCommand(ws.serverId, msg.command);
           }
         } catch {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'error', message: 'Invalid WebSocket payload.' }));
-          }
+          this.safeWsSend(ws, { type: 'error', message: 'Invalid WebSocket payload.' });
         }
       });
 
@@ -718,11 +737,12 @@ export class ServerRuntimeManager {
 
     // 2. Remote Node Daemon Agent WebSockets (/ws/daemon)
     this.daemonWss.on('connection', (ws: DaemonSocket) => {
+      ws.on('error', () => {});
       ws.isDaemonAuthed = false;
 
       const authTimeout = setTimeout(() => {
         if (!ws.isDaemonAuthed && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Daemon authentication timeout.' }));
+          this.safeWsSend(ws, { type: 'error', message: 'Daemon authentication timeout.' });
           ws.close(4001, 'Daemon auth timeout');
         }
       }, 10_000);
@@ -737,7 +757,7 @@ export class ServerRuntimeManager {
           }
 
           if (!ws.isDaemonAuthed || !ws.nodeId) {
-            ws.send(JSON.stringify({ type: 'error', message: 'Daemon not authenticated.' }));
+            this.safeWsSend(ws, { type: 'error', message: 'Daemon not authenticated.' });
             return;
           }
 
@@ -755,12 +775,16 @@ export class ServerRuntimeManager {
             this.connectedDaemons.delete(ws.nodeId);
             console.log(`[TigerCloud Panel] Node Daemon disconnected: ${active.nodeName} (Node #${ws.nodeId})`);
             // Mark servers hosted on that disconnected node as offline
-            if (db.open) {
-              const nodeServers = db.prepare('SELECT id FROM servers WHERE node_id = ?').all(ws.nodeId) as Array<{ id: number }>;
-              for (const s of nodeServers) {
-                this.setStatus(s.id, 'offline');
-                this.appendLog(s.id, 'warn', `[TigerCloud Panel] Lost connection to Node "${active.nodeName}" Daemon.`);
+            try {
+              if (db.open) {
+                const nodeServers = db.prepare('SELECT id FROM servers WHERE node_id = ?').all(ws.nodeId) as Array<{ id: number }>;
+                for (const s of nodeServers) {
+                  this.setStatus(s.id, 'offline');
+                  this.appendLog(s.id, 'warn', `[TigerCloud Panel] Lost connection to Node "${active.nodeName}" Daemon.`);
+                }
               }
+            } catch (err) {
+              console.warn('[TigerCloud Panel] Daemon disconnect cleanup warning:', err);
             }
           }
         }
@@ -779,93 +803,105 @@ export class ServerRuntimeManager {
   }
 
   private handleDaemonAuth(ws: DaemonSocket, msg: Record<string, unknown>) {
-    const token = String(msg.token ?? '').trim();
-    if (!token) {
-      ws.send(JSON.stringify({ type: 'auth_error', message: 'NODE_TOKEN is required.' }));
-      ws.close(4002, 'Missing token');
-      return;
-    }
+    try {
+      const token = String(msg.token ?? '').trim();
+      if (!token) {
+        this.safeWsSend(ws, { type: 'auth_error', message: 'NODE_TOKEN is required.' });
+        ws.close(4002, 'Missing token');
+        return;
+      }
 
-    const nodes = db.prepare('SELECT * FROM nodes').all() as DbNode[];
-    const matchedNode = nodes.find((n) => safeTokenEqual(n.daemon_token, token));
-    if (!matchedNode) {
-      ws.send(JSON.stringify({ type: 'auth_error', message: 'Invalid Node Authentication Token.' }));
-      ws.close(4003, 'Invalid token');
-      return;
-    }
+      const nodes = db.prepare('SELECT * FROM nodes').all() as DbNode[];
+      const matchedNode = nodes.find((n) => safeTokenEqual(n.daemon_token, token));
+      if (!matchedNode) {
+        this.safeWsSend(ws, { type: 'auth_error', message: 'Invalid Node Authentication Token.' });
+        ws.close(4003, 'Invalid token');
+        return;
+      }
 
-    // Close any stale connection for the same node
-    const prev = this.connectedDaemons.get(matchedNode.id);
-    if (prev && prev.socket !== ws && prev.socket.readyState === WebSocket.OPEN) {
-      prev.socket.close(4009, 'Replaced by new daemon connection');
-    }
+      // Close any stale connection for the same node
+      const prev = this.connectedDaemons.get(matchedNode.id);
+      if (prev && prev.socket !== ws && prev.socket.readyState === WebSocket.OPEN) {
+        try {
+          prev.socket.close(4009, 'Replaced by new daemon connection');
+        } catch {
+          // ignore
+        }
+      }
 
-    ws.isDaemonAuthed = true;
-    ws.nodeId = matchedNode.id;
+      ws.isDaemonAuthed = true;
+      ws.nodeId = matchedNode.id;
 
-    const now = Date.now();
-    const cfRaw = (msg.cloudflared && typeof msg.cloudflared === 'object'
-      ? msg.cloudflared
-      : {}) as Record<string, unknown>;
-    const cfStatusStr = String(cfRaw.status ?? 'inactive');
-    const cfState: CloudflaredState = ['inactive', 'starting', 'active', 'error'].includes(cfStatusStr)
-      ? (cfStatusStr as CloudflaredState)
-      : 'inactive';
+      const now = Date.now();
+      const cfRaw = (msg.cloudflared && typeof msg.cloudflared === 'object'
+        ? msg.cloudflared
+        : {}) as Record<string, unknown>;
+      const cfStatusStr = String(cfRaw.status ?? 'inactive');
+      const cfState: CloudflaredState = ['inactive', 'starting', 'active', 'error'].includes(cfStatusStr)
+        ? (cfStatusStr as CloudflaredState)
+        : 'inactive';
 
-    const memTotalMb = Math.max(0, Math.floor(Number(msg.memTotalMb ?? 0)));
-    const memFreeMb = Math.max(0, Math.floor(Number(msg.memFreeMb ?? Math.max(0, memTotalMb - Number(msg.memUsedMb ?? 0)))));
-    const memUsedMb = Math.max(0, Math.floor(Number(msg.memUsedMb ?? Math.max(0, memTotalMb - memFreeMb))));
-    const diskTotalMb = Math.max(0, Math.floor(Number(msg.diskTotalMb ?? 0)));
-    const diskFreeMb = Math.max(0, Math.floor(Number(msg.diskFreeMb ?? Math.max(0, diskTotalMb - Number(msg.diskUsedMb ?? 0)))));
-    const diskUsedMb = Math.max(0, Math.floor(Number(msg.diskUsedMb ?? Math.max(0, diskTotalMb - diskFreeMb))));
+      const memTotalMb = Math.max(0, Math.floor(Number(msg.memTotalMb ?? 0)));
+      const memFreeMb = Math.max(0, Math.floor(Number(msg.memFreeMb ?? Math.max(0, memTotalMb - Number(msg.memUsedMb ?? 0)))));
+      const memUsedMb = Math.max(0, Math.floor(Number(msg.memUsedMb ?? Math.max(0, memTotalMb - memFreeMb))));
+      const diskTotalMb = Math.max(0, Math.floor(Number(msg.diskTotalMb ?? 0)));
+      const diskFreeMb = Math.max(0, Math.floor(Number(msg.diskFreeMb ?? Math.max(0, diskTotalMb - Number(msg.diskUsedMb ?? 0)))));
+      const diskUsedMb = Math.max(0, Math.floor(Number(msg.diskUsedMb ?? Math.max(0, diskTotalMb - diskFreeMb))));
 
-    this.connectedDaemons.set(matchedNode.id, {
-      nodeId: matchedNode.id,
-      nodeName: matchedNode.name,
-      socket: ws,
-      hostname: String(msg.hostname ?? matchedNode.fqdn),
-      osPlatform: String(msg.osPlatform ?? 'linux'),
-      dockerAvailable: Boolean(msg.dockerAvailable),
-      dockerVersion: String(msg.dockerVersion ?? ''),
-      cpuCount: Math.max(0, Number(msg.cpuCount ?? 0)),
-      cpuLoadPercent: Math.max(0, Number(msg.cpuLoadPercent ?? 0)),
-      loadAvg1m: Math.max(0, Number(msg.loadAvg1m ?? 0)),
-      memTotalMb,
-      memFreeMb,
-      memUsedMb,
-      diskTotalMb,
-      diskFreeMb,
-      diskUsedMb,
-      runningContainers: Number(msg.runningContainers ?? 0),
-      connectedAt: now,
-      lastHeartbeatAt: now,
-      agentVersion: String(msg.agentVersion ?? '2.3.0'),
-      cloudflaredActive: Boolean(cfRaw.active),
-      cloudflaredStatus: cfState,
-      cloudflaredBinaryInstalled: Boolean(cfRaw.binaryInstalled),
-      cloudflaredError: typeof cfRaw.errorMessage === 'string' ? cfRaw.errorMessage : null,
-    });
-
-    if (memTotalMb >= 512 && diskTotalMb >= 1024) {
-      db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
+      this.connectedDaemons.set(matchedNode.id, {
+        nodeId: matchedNode.id,
+        nodeName: matchedNode.name,
+        socket: ws,
+        hostname: String(msg.hostname ?? matchedNode.fqdn),
+        osPlatform: String(msg.osPlatform ?? 'linux'),
+        dockerAvailable: Boolean(msg.dockerAvailable),
+        dockerVersion: String(msg.dockerVersion ?? ''),
+        cpuCount: Math.max(0, Number(msg.cpuCount ?? 0)),
+        cpuLoadPercent: Math.max(0, Number(msg.cpuLoadPercent ?? 0)),
+        loadAvg1m: Math.max(0, Number(msg.loadAvg1m ?? 0)),
         memTotalMb,
+        memFreeMb,
+        memUsedMb,
         diskTotalMb,
-        matchedNode.id
-      );
-    } else {
-      db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(matchedNode.id);
-    }
+        diskFreeMb,
+        diskUsedMb,
+        runningContainers: Number(msg.runningContainers ?? 0),
+        connectedAt: now,
+        lastHeartbeatAt: now,
+        agentVersion: String(msg.agentVersion ?? '2.3.0'),
+        cloudflaredActive: Boolean(cfRaw.active),
+        cloudflaredStatus: cfState,
+        cloudflaredBinaryInstalled: Boolean(cfRaw.binaryInstalled),
+        cloudflaredError: typeof cfRaw.errorMessage === 'string' ? cfRaw.errorMessage : null,
+      });
 
-    ws.send(
-      JSON.stringify({
+      if (memTotalMb >= 512 && diskTotalMb >= 1024) {
+        db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
+          memTotalMb,
+          diskTotalMb,
+          matchedNode.id
+        );
+      } else {
+        db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(matchedNode.id);
+      }
+
+      this.safeWsSend(ws, {
         type: 'auth_ok',
         nodeId: matchedNode.id,
         nodeName: matchedNode.name,
         cloudflaredToken: matchedNode.cloudflared_token || '',
-      })
-    );
+      });
 
-    console.log(`[TigerCloud Panel] Node Daemon ONLINE: ${matchedNode.name} (${String(msg.hostname ?? matchedNode.fqdn)})`);
+      console.log(`[TigerCloud Panel] Node Daemon ONLINE: ${matchedNode.name} (${String(msg.hostname ?? matchedNode.fqdn)})`);
+    } catch (err) {
+      console.error('[TigerCloud Panel] Daemon auth error:', err);
+      this.safeWsSend(ws, { type: 'auth_error', message: 'Internal daemon authentication error.' });
+      try {
+        ws.close(4500, 'Internal error');
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private handleDaemonMessage(nodeId: number, msg: Record<string, unknown>) {
@@ -914,14 +950,26 @@ export class ServerRuntimeManager {
       daemon.runningContainers = Number(msg.runningContainers ?? daemon.runningContainers);
       applyCloudflaredPayload(msg.cloudflared);
 
-      if (daemon.memTotalMb >= 512 && daemon.diskTotalMb >= 1024) {
-        db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
-          daemon.memTotalMb,
-          daemon.diskTotalMb,
-          nodeId
-        );
-      } else {
-        db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(nodeId);
+      try {
+        if (daemon.socket.readyState === WebSocket.OPEN) {
+          daemon.socket.send(JSON.stringify({ type: 'heartbeat_ack', ts: Date.now() }));
+        }
+      } catch {
+        // Ignore transient socket send errors
+      }
+
+      try {
+        if (daemon.memTotalMb >= 512 && daemon.diskTotalMb >= 1024) {
+          db.prepare("UPDATE nodes SET memory_mb = ?, disk_mb = ?, last_heartbeat_at = datetime('now') WHERE id = ?").run(
+            daemon.memTotalMb,
+            daemon.diskTotalMb,
+            nodeId
+          );
+        } else {
+          db.prepare("UPDATE nodes SET last_heartbeat_at = datetime('now') WHERE id = ?").run(nodeId);
+        }
+      } catch (err) {
+        console.warn(`[TigerCloud Panel] Heartbeat DB update skipped for node #${nodeId}:`, err);
       }
       return;
     }
@@ -983,7 +1031,7 @@ export class ServerRuntimeManager {
 
   private handleWsAuth(ws: AuthedSocket, token: unknown, serverId: number) {
     if (typeof token !== 'string' || !Number.isInteger(serverId) || serverId <= 0) {
-      ws.send(JSON.stringify({ type: 'error', message: 'Invalid auth payload.' }));
+      this.safeWsSend(ws, { type: 'error', message: 'Invalid auth payload.' });
       ws.close(4002, 'Invalid payload');
       return;
     }
@@ -992,7 +1040,7 @@ export class ServerRuntimeManager {
       const user = this.resolveUserFromToken(token);
       const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as DbServer | undefined;
       if (!user || !srv) {
-        ws.send(JSON.stringify({ type: 'error', message: 'User or server not found.' }));
+        this.safeWsSend(ws, { type: 'error', message: 'User or server not found.' });
         ws.close(4003, 'Not found');
         return;
       }
@@ -1000,10 +1048,18 @@ export class ServerRuntimeManager {
       const subRow = db
         .prepare('SELECT permissions_json FROM server_subusers WHERE server_id = ? AND user_id = ?')
         .get(srv.id, user.id) as { permissions_json: string } | undefined;
-      const perms = subRow ? (JSON.parse(subRow.permissions_json || '[]') as string[]) : null;
+      let perms: string[] | null = null;
+      if (subRow) {
+        try {
+          const parsed = JSON.parse(subRow.permissions_json || '[]');
+          perms = Array.isArray(parsed) ? (parsed as string[]) : [];
+        } catch {
+          perms = [];
+        }
+      }
 
       if (!hasServerPermission({ id: user.id, role: user.role }, srv.owner_id, perms, 'console.read')) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Access denied to server console.' }));
+        this.safeWsSend(ws, { type: 'error', message: 'Access denied to server console.' });
         ws.close(4003, 'Forbidden');
         return;
       }
@@ -1024,27 +1080,29 @@ export class ServerRuntimeManager {
       const state = this.ensureState(srv);
       const nodeOnline = this.isNodeConnected(srv.node_id);
 
-      ws.send(
-        JSON.stringify({
-          type: 'init',
-          serverId: srv.id,
-          status: state.status,
-          suspended: Boolean(srv.suspended),
-          nodeConnected: nodeOnline,
-          engineMode: nodeOnline ? 'daemon' : this.dockerAvailable ? 'docker' : 'offline',
-          uptimeSec: state.startedAt ? Math.floor((Date.now() - state.startedAt) / 1000) : 0,
-          logs: state.logs,
-          history: state.history,
-          limits: {
-            memoryMb: srv.memory_mb,
-            cpuPercent: srv.cpu_percent,
-            diskMb: srv.disk_mb,
-          },
-        })
-      );
+      this.safeWsSend(ws, {
+        type: 'init',
+        serverId: srv.id,
+        status: state.status,
+        suspended: Boolean(srv.suspended),
+        nodeConnected: nodeOnline,
+        engineMode: nodeOnline ? 'daemon' : this.dockerAvailable ? 'docker' : 'offline',
+        uptimeSec: state.startedAt ? Math.floor((Date.now() - state.startedAt) / 1000) : 0,
+        logs: state.logs,
+        history: state.history,
+        limits: {
+          memoryMb: srv.memory_mb,
+          cpuPercent: srv.cpu_percent,
+          diskMb: srv.disk_mb,
+        },
+      });
     } catch {
-      ws.send(JSON.stringify({ type: 'error', message: 'Invalid or expired authentication token.' }));
-      ws.close(4001, 'Unauthorized');
+      this.safeWsSend(ws, { type: 'error', message: 'Invalid or expired authentication token.' });
+      try {
+        ws.close(4001, 'Unauthorized');
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -1054,48 +1112,60 @@ export class ServerRuntimeManager {
     const raw = JSON.stringify(payload);
     for (const sock of room) {
       if (sock.readyState === WebSocket.OPEN) {
-        sock.send(raw);
+        try {
+          sock.send(raw);
+        } catch {
+          // Ignore dropped socket
+        }
       }
     }
   }
 
   public appendLog(serverId: number, level: ConsoleLogEntry['level'], text: string) {
-    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as DbServer | undefined;
-    if (!srv) return;
-    const state = this.ensureState(srv);
-    const entry = makeLog(level, text);
-    state.logs.push(entry);
-    if (state.logs.length > MAX_LOGS) {
-      state.logs.splice(0, state.logs.length - MAX_LOGS);
+    try {
+      const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as DbServer | undefined;
+      if (!srv) return;
+      const state = this.ensureState(srv);
+      const entry = makeLog(level, text);
+      state.logs.push(entry);
+      if (state.logs.length > MAX_LOGS) {
+        state.logs.splice(0, state.logs.length - MAX_LOGS);
+      }
+      this.broadcast(serverId, { type: 'log', entry });
+    } catch {
+      // Ignore logging error during shutdown/delete
     }
-    this.broadcast(serverId, { type: 'log', entry });
   }
 
   private setStatus(serverId: number, status: ServerRuntimeState['status']) {
-    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as DbServer | undefined;
-    if (!srv) return;
-    const state = this.ensureState(srv);
-    state.status = status;
+    try {
+      const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as DbServer | undefined;
+      if (!srv) return;
+      const state = this.ensureState(srv);
+      state.status = status;
 
-    if (status === 'online') {
-      state.startedAt = state.startedAt ?? Date.now();
-    } else if (status === 'offline') {
-      state.startedAt = null;
-      const zeroPt = createZeroTelemetryPoint(this.getRealDiskUsageMb(srv.uuid, srv.disk_mb));
-      state.history.push(zeroPt);
-      if (state.history.length > MAX_HISTORY) state.history.splice(0, state.history.length - MAX_HISTORY);
-      this.broadcast(serverId, { type: 'stats', stats: zeroPt, uptimeSec: 0 });
+      if (status === 'online') {
+        state.startedAt = state.startedAt ?? Date.now();
+      } else if (status === 'offline') {
+        state.startedAt = null;
+        const zeroPt = createZeroTelemetryPoint(this.getRealDiskUsageMb(srv.uuid, srv.disk_mb));
+        state.history.push(zeroPt);
+        if (state.history.length > MAX_HISTORY) state.history.splice(0, state.history.length - MAX_HISTORY);
+        this.broadcast(serverId, { type: 'stats', stats: zeroPt, uptimeSec: 0 });
+      }
+
+      db.prepare('UPDATE servers SET status = ? WHERE id = ?').run(status, serverId);
+      const nodeOnline = this.isNodeConnected(srv.node_id);
+      this.broadcast(serverId, {
+        type: 'status',
+        status,
+        nodeConnected: nodeOnline,
+        engineMode: nodeOnline ? 'daemon' : this.dockerAvailable ? 'docker' : 'offline',
+        uptimeSec: state.startedAt ? Math.floor((Date.now() - state.startedAt) / 1000) : 0,
+      });
+    } catch {
+      // Ignore status update errors if server deleted or DB closing
     }
-
-    db.prepare('UPDATE servers SET status = ? WHERE id = ?').run(status, serverId);
-    const nodeOnline = this.isNodeConnected(srv.node_id);
-    this.broadcast(serverId, {
-      type: 'status',
-      status,
-      nodeConnected: nodeOnline,
-      engineMode: nodeOnline ? 'daemon' : this.dockerAvailable ? 'docker' : 'offline',
-      uptimeSec: state.startedAt ? Math.floor((Date.now() - state.startedAt) / 1000) : 0,
-    });
   }
 
   private clearTimers(state: ServerRuntimeState) {
@@ -1215,23 +1285,21 @@ export class ServerRuntimeManager {
       } else if (signal === 'stop') {
         this.setStatus(serverId, 'stopping');
       }
-      daemon.socket.send(
-        JSON.stringify({
-          type: 'power',
-          signal,
-          server: {
-            id: srv.id,
-            uuid: srv.uuid,
-            name: srv.name,
-            docker_image: srv.docker_image,
-            startup_command: srv.startup_command,
-            memory_mb: srv.memory_mb,
-            cpu_percent: srv.cpu_percent,
-            disk_mb: srv.disk_mb,
-            port: srv.port,
-          },
-        })
-      );
+      this.safeWsSend(daemon.socket, {
+        type: 'power',
+        signal,
+        server: {
+          id: srv.id,
+          uuid: srv.uuid,
+          name: srv.name,
+          docker_image: srv.docker_image,
+          startup_command: srv.startup_command,
+          memory_mb: srv.memory_mb,
+          cpu_percent: srv.cpu_percent,
+          disk_mb: srv.disk_mb,
+          port: srv.port,
+        },
+      });
       return;
     }
 
@@ -1311,14 +1379,12 @@ export class ServerRuntimeManager {
         this.appendLog(serverId, 'warn', '[TigerCloud Panel] Server is offline. Start the container before sending commands.');
         return;
       }
-      daemon.socket.send(
-        JSON.stringify({
-          type: 'command',
-          serverId: srv.id,
-          uuid: srv.uuid,
-          command: trimmed,
-        })
-      );
+      this.safeWsSend(daemon.socket, {
+        type: 'command',
+        serverId: srv.id,
+        uuid: srv.uuid,
+        command: trimmed,
+      });
       return;
     }
 
@@ -1407,11 +1473,15 @@ export class ServerRuntimeManager {
   }
 
   private checkDueSchedules() {
-    const due = db
-      .prepare("SELECT id FROM server_schedules WHERE is_active = 1 AND next_run_at IS NOT NULL AND next_run_at <= datetime('now')")
-      .all() as Array<{ id: number }>;
-    for (const row of due) {
-      this.runScheduleNow(row.id).catch(() => {});
+    try {
+      const due = db
+        .prepare("SELECT id FROM server_schedules WHERE is_active = 1 AND next_run_at IS NOT NULL AND next_run_at <= datetime('now')")
+        .all() as Array<{ id: number }>;
+      for (const row of due) {
+        this.runScheduleNow(row.id).catch(() => {});
+      }
+    } catch {
+      // Ignore transient DB read failures on scheduler tick
     }
   }
 

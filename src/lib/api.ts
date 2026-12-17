@@ -64,3 +64,68 @@ export function getConsoleWsUrl(serverId?: number): string {
     ? `${proto}//${window.location.host}/ws/console/${serverId}`
     : `${proto}//${window.location.host}/ws/console`;
 }
+
+export async function streamNdjsonPost<T>(
+  url: string,
+  options: {
+    token?: string | null;
+    body: unknown;
+    onEvent: (event: T) => void;
+    signal?: AbortSignal;
+  }
+): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (options.token) {
+    headers['Authorization'] = `Bearer ${options.token}`;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(options.body),
+    signal: options.signal,
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new ApiError(err?.error || `Request failed (${res.status})`, res.status);
+  }
+
+  if (!res.body) {
+    throw new ApiError('Streaming response body unavailable.', 500);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx = buffer.indexOf('\n');
+    while (nlIdx !== -1) {
+      const line = buffer.slice(0, nlIdx).trim();
+      buffer = buffer.slice(nlIdx + 1);
+      if (line) {
+        try {
+          options.onEvent(JSON.parse(line) as T);
+        } catch {
+          // Ignore malformed chunk lines
+        }
+      }
+      nlIdx = buffer.indexOf('\n');
+    }
+  }
+
+  const remainder = buffer.trim();
+  if (remainder) {
+    try {
+      options.onEvent(JSON.parse(remainder) as T);
+    } catch {
+      // Ignore trailing non-JSON fragment
+    }
+  }
+}

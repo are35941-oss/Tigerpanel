@@ -6,6 +6,7 @@ import express from 'express';
 import { DATA_ROOT } from './db';
 import { createAuthMiddleware } from './middleware';
 import { createAdminRouter } from './routes/admin';
+import { createAiBuilderRouter } from './routes/aiBuilder';
 import { createAuthAndAccountRouter } from './routes/authAndAccount';
 import { createClientServersRouter } from './routes/clientServers';
 import { createMinecraftToolsRouter } from './routes/minecraftTools';
@@ -48,26 +49,39 @@ export async function startPanelServer({ mode, port, appRoot, isCompiledBundle }
   // Allow base64 file uploads up to 15 MB
   app.use(express.json({ limit: '15mb' }));
 
-  const runtime = new ServerRuntimeManager(jwtSecret);
+  const runtime = new ServerRuntimeManager(jwtSecret, appRoot);
   const tunnels = new TunnelManager();
   const auth = createAuthMiddleware(jwtSecret);
 
   app.get('/api/health', (_req, res) => {
-    const engine = runtime.getEngineInfo();
-    res.json({
-      status: 'ok',
-      mode,
-      port,
-      engine: engine.mode,
-      dockerAvailable: engine.dockerAvailable,
-      connectedNodes: engine.connectedNodes,
-      uptimeSec: Math.floor(process.uptime()),
-    });
+    try {
+      const engine = runtime.getEngineInfo();
+      res.status(200).json({
+        status: 'ok',
+        mode,
+        port,
+        engine: engine.mode,
+        dockerAvailable: engine.dockerAvailable,
+        connectedNodes: engine.connectedNodes,
+        uptimeSec: Math.floor(process.uptime()),
+      });
+    } catch {
+      res.status(200).json({
+        status: 'ok',
+        mode,
+        port,
+        engine: 'offline',
+        dockerAvailable: false,
+        connectedNodes: 0,
+        uptimeSec: Math.floor(process.uptime()),
+      });
+    }
   });
 
   app.use('/api', createAuthAndAccountRouter(runtime, auth));
   app.use('/api', createClientServersRouter(runtime, tunnels, auth));
   app.use('/api', createMinecraftToolsRouter(runtime, tunnels, auth));
+  app.use('/api/ai', createAiBuilderRouter(runtime, auth));
   app.use('/api/admin', createAdminRouter(runtime, tunnels, auth));
 
   // Unmatched API endpoints return JSON 404 instead of SPA HTML

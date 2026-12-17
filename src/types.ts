@@ -126,6 +126,14 @@ export interface CloudflaredStatus {
   logs: string[];
 }
 
+export type AiProviderType = 'gemini' | 'openai';
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 export interface PanelSettingsData {
   panel_name: string;
   panel_logo_url: string;
@@ -144,7 +152,69 @@ export interface PanelSettingsData {
   has_cloudflared_token: boolean;
   cloudflared_token_preview: string;
   cloudflared: CloudflaredStatus;
+  ai_enabled?: boolean;
+  ai_provider?: AiProviderType;
+  ai_model?: string;
+  ai_base_url?: string;
+  has_ai_api_key?: boolean;
+  ai_api_key_preview?: string;
+  ai_last_tested_ok?: boolean;
 }
+
+export interface AiPublicStatus {
+  enabled: boolean;
+  configured: boolean;
+  provider: AiProviderType;
+  model: string;
+}
+
+export interface AiSmpBuildPlan {
+  software: 'paper' | 'purpur' | 'vanilla' | 'velocity';
+  version: string;
+  plugins: string[];
+  serverProperties: Record<string, string>;
+  startupFlags: string;
+  summary: string;
+}
+
+export type AiBuildStreamEvent =
+  | {
+      type: 'step';
+      step: string;
+      status: 'running' | 'done' | 'warn';
+      message: string;
+      plugin?: string;
+      filename?: string;
+    }
+  | {
+      type: 'plan';
+      plan: AiSmpBuildPlan;
+    }
+  | {
+      type: 'done';
+      previewOnly?: boolean;
+      message: string;
+      plan: AiSmpBuildPlan;
+      installedJar?: {
+        software: string;
+        version: string;
+        buildLabel: string;
+        bytes: number;
+        sha256: string;
+        targetFile: string;
+      };
+      installedPlugins?: Array<{
+        requested: string;
+        filename: string;
+        versionNumber: string;
+        source: string;
+      }>;
+      failedPlugins?: Array<{ requested: string; reason: string }>;
+    }
+  | {
+      type: 'error';
+      message: string;
+    };
 
 export interface NodeDaemonStatus {
   isOnline: boolean;

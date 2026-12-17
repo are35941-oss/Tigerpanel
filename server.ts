@@ -32,18 +32,39 @@ function resolveAppRoot(fromDir: string): string {
 const APP_ROOT = resolveAppRoot(__dirname);
 const IS_COMPILED_BUNDLE = path.basename(__filename).endsWith('.mjs');
 
-// Load .env BEFORE dynamically importing panel/db modules so DATA_ROOT, SERVERS_DIR, PORT, and MODE apply everywhere.
+// Clear empty-string environment placeholders so dotenv.config can populate values from .env
+for (const key of [
+  'MODE',
+  'PORT',
+  'DAEMON_PORT',
+  'DATABASE_PATH',
+  'DATA_ROOT',
+  'SERVERS_DIR',
+  'BACKUPS_DIR',
+  'VOLUMES_DIR',
+  'JWT_SECRET',
+  'PANEL_URL',
+  'NODE_TOKEN',
+  'DAEMON_ENV_FILE',
+]) {
+  if (process.env[key] !== undefined && process.env[key]?.trim() === '') {
+    delete process.env[key];
+  }
+}
+
+// Load .env explicitly from project root (__dirname / APP_ROOT) with fallback to process.cwd() BEFORE dynamically importing panel/db modules.
 // When running a dedicated multi-node daemon with DAEMON_ENV_FILE, load that isolated node file instead of Panel .env.
 const preMode = String(process.env.MODE || 'panel').trim().toLowerCase();
 const daemonEnvFile = process.env.DAEMON_ENV_FILE?.trim();
+const appRootEnv = path.resolve(APP_ROOT, '.env');
+const cwdEnv = path.resolve(process.cwd(), '.env');
+
 if (preMode === 'daemon' && daemonEnvFile && fs.existsSync(daemonEnvFile)) {
-  dotenv.config({ path: daemonEnvFile, override: false });
-} else {
-  dotenv.config();
-  const appRootEnv = path.resolve(APP_ROOT, '.env');
-  if (fs.existsSync(appRootEnv)) {
-    dotenv.config({ path: appRootEnv, override: false });
-  }
+  dotenv.config({ path: daemonEnvFile, override: false, quiet: true });
+} else if (fs.existsSync(appRootEnv)) {
+  dotenv.config({ path: appRootEnv, override: false, quiet: true });
+} else if (fs.existsSync(cwdEnv)) {
+  dotenv.config({ path: cwdEnv, override: false, quiet: true });
 }
 
 const MODE = String(process.env.MODE || 'panel').trim().toLowerCase();

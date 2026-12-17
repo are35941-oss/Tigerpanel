@@ -17,6 +17,7 @@ COPY package-lock.json* ./
 RUN npm install --legacy-peer-deps
 
 COPY tsconfig.json vite.config.ts index.html ./
+COPY public ./public
 COPY src ./src
 COPY server.ts ./
 COPY server ./server
@@ -50,6 +51,7 @@ RUN mkdir -p /var/lib/tigercloud/data /var/lib/tigercloud/volumes /var/lib/tiger
 
 ENV NODE_ENV=production \
     UV_THREADPOOL_SIZE=4 \
+    SQLITE_JOURNAL_MODE=DELETE \
     MODE=both \
     PORT=3000 \
     DAEMON_PORT=1020 \

@@ -7,7 +7,7 @@ import {
   validateMinecraftVersion,
 } from './security';
 
-export type MinecraftSoftware = 'paper' | 'purpur' | 'vanilla';
+export type MinecraftSoftware = 'paper' | 'purpur' | 'vanilla' | 'velocity';
 export type PluginSource = 'modrinth' | 'hangar';
 
 export interface PluginSearchResult {
@@ -131,10 +131,9 @@ export async function fetchAvailableVersions(software: MinecraftSoftware): Promi
   latest: string | null;
   sourceUrl: string;
 }> {
-  if (software === 'paper') {
-    const data = await fetchJson<{ versions: Record<string, string[]> | string[] }>(
-      'https://fill.papermc.io/v3/projects/paper'
-    );
+  if (software === 'paper' || software === 'velocity') {
+    const apiUrl = `https://fill.papermc.io/v3/projects/${software}`;
+    const data = await fetchJson<{ versions: Record<string, string[]> | string[] }>(apiUrl);
     const flatVersions = Array.isArray(data.versions)
       ? [...data.versions].reverse()
       : Object.values(data.versions ?? {}).flat();
@@ -145,7 +144,7 @@ export async function fetchAvailableVersions(software: MinecraftSoftware): Promi
       software,
       versions: finalList,
       latest: finalList[0] ?? null,
-      sourceUrl: 'https://fill.papermc.io/v3/projects/paper',
+      sourceUrl: apiUrl,
     };
   }
 
@@ -200,23 +199,23 @@ export async function installServerVersionJar(params: {
   let downloadUrl = '';
   let buildLabel = version;
 
-  if (software === 'paper') {
+  if (software === 'paper' || software === 'velocity') {
     const builds = await fetchJson<
       Array<{
         id: number;
         channel?: string;
         downloads?: Record<string, { name?: string; url?: string }>;
       }>
-    >(`https://fill.papermc.io/v3/projects/paper/versions/${encodeURIComponent(version)}/builds`);
+    >(`https://fill.papermc.io/v3/projects/${software}/versions/${encodeURIComponent(version)}/builds`);
 
     const chosen =
       builds.find((b) => b.channel === 'STABLE' && b.downloads?.['server:default']?.url) ??
       builds.find((b) => b.downloads?.['server:default']?.url);
     const dl = chosen?.downloads?.['server:default'];
     if (!chosen || !dl?.url) {
-      throw new Error(`No downloadable Paper build found for Minecraft ${version}.`);
+      throw new Error(`No downloadable ${software === 'velocity' ? 'Velocity' : 'Paper'} build found for ${version}.`);
     }
-    buildLabel = `Paper ${version} #${chosen.id}`;
+    buildLabel = `${software === 'velocity' ? 'Velocity' : 'Paper'} ${version} #${chosen.id}`;
     downloadUrl = dl.url;
   } else if (software === 'purpur') {
     const meta = await fetchJson<{ builds?: { latest?: string } }>(
@@ -375,6 +374,7 @@ export async function installPluginJar(params: {
   projectId: string;
   slug?: string;
   mcVersion?: string;
+  preferredLoaders?: string[];
 }): Promise<{
   filename: string;
   versionNumber: string;
@@ -382,7 +382,7 @@ export async function installPluginJar(params: {
   sha256: string;
   downloadUrl: string;
 }> {
-  const { serverDir, source, projectId, slug, mcVersion } = params;
+  const { serverDir, source, projectId, slug, mcVersion, preferredLoaders } = params;
   const pluginsDir = resolveSafeServerPath(serverDir, 'plugins');
   fs.mkdirSync(pluginsDir, { recursive: true });
 
@@ -408,9 +408,12 @@ export async function installPluginJar(params: {
     const jarVersions = (versions ?? []).filter((v) =>
       v.files?.some((f) => f.filename.toLowerCase().endsWith('.jar'))
     );
+    const targetLoaders = preferredLoaders && preferredLoaders.length > 0
+      ? preferredLoaders.map((l) => l.toLowerCase())
+      : ['paper', 'purpur', 'spigot', 'bukkit'];
     const chosen =
       jarVersions.find((v) =>
-        (v.loaders ?? []).some((l) => ['paper', 'purpur', 'spigot', 'bukkit'].includes(l.toLowerCase()))
+        (v.loaders ?? []).some((l) => targetLoaders.includes(l.toLowerCase()))
       ) ?? jarVersions[0];
     if (!chosen) {
       throw new Error('No downloadable .jar release found for this Modrinth plugin.');

@@ -482,9 +482,16 @@ export function validateSafeMountPath(rawPath: string): { valid: boolean; normal
   return { valid: true, normalized };
 }
 
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}$/;
+
 export function validateLogoUrl(raw: string): boolean {
   const value = String(raw ?? '').trim();
   if (!value) return true;
+  if (value.startsWith('data:')) {
+    if (value.length > 750_000) return false;
+    return SAFE_RASTER_DATA_IMAGE_RE.test(value);
+  }
   if (value.length > 512) return false;
   if (value.startsWith('/')) return !value.startsWith('//');
   try {

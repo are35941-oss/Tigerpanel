@@ -27,20 +27,24 @@ export function createAuthAndAccountRouter(
   // =========================================================================
 
   router.get('/auth/status', (_req, res) => {
-    const row = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number };
-    const regSetting = getPanelSetting('registration_enabled');
-    const registrationEnabled = row.count === 0 ? true : regSetting !== 'false';
-    const panelName = getPanelSetting('panel_name') || 'TigerCloud Panel';
-    const panelLogoUrl = getPanelSetting('panel_logo_url') || '';
-    const defaultTheme = validateTheme(getPanelSetting('default_theme')) ?? 'cyber';
-    res.json({
-      hasUsers: row.count > 0,
-      requiresFirstOwner: row.count === 0,
-      registrationEnabled,
-      panelName,
-      panelLogoUrl,
-      defaultTheme,
-    });
+    try {
+      const row = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number };
+      const regSetting = getPanelSetting('registration_enabled');
+      const registrationEnabled = row.count === 0 ? true : regSetting !== 'false';
+      const panelName = getPanelSetting('panel_name') || 'TigerCloud Panel';
+      const panelLogoUrl = getPanelSetting('panel_logo_url') || '';
+      const defaultTheme = validateTheme(getPanelSetting('default_theme')) ?? 'cyber';
+      res.json({
+        hasUsers: row.count > 0,
+        requiresFirstOwner: row.count === 0,
+        registrationEnabled,
+        panelName,
+        panelLogoUrl,
+        defaultTheme,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to read panel authentication status.' });
+    }
   });
 
   router.post('/auth/register', async (req, res) => {
@@ -153,13 +157,17 @@ export function createAuthAndAccountRouter(
   // =========================================================================
 
   router.patch('/account/theme', auth.requireAuth, (req: AuthedRequest, res) => {
-    const theme = validateTheme(req.body?.theme);
-    if (!theme) {
-      return res.status(400).json({ error: 'Invalid theme selected.' });
+    try {
+      const theme = validateTheme(req.body?.theme);
+      if (!theme) {
+        return res.status(400).json({ error: 'Invalid theme selected.' });
+      }
+      db.prepare('UPDATE users SET theme = ? WHERE id = ?').run(theme, req.user!.id);
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
+      return res.json({ user: toPublicUser(updated), theme });
+    } catch {
+      return res.status(500).json({ error: 'Unable to update theme preference.' });
     }
-    db.prepare('UPDATE users SET theme = ? WHERE id = ?').run(theme, req.user!.id);
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
-    return res.json({ user: toPublicUser(updated), theme });
   });
 
   router.patch('/account/email', auth.requireAuth, async (req: AuthedRequest, res) => {
@@ -184,123 +192,151 @@ export function createAuthAndAccountRouter(
   });
 
   router.patch('/account/password', auth.requireAuth, async (req: AuthedRequest, res) => {
-    const currentPassword = String(req.body?.current_password ?? '');
-    const newPassword = String(req.body?.new_password ?? '');
+    try {
+      const currentPassword = String(req.body?.current_password ?? '');
+      const newPassword = String(req.body?.new_password ?? '');
 
-    const valid = await bcrypt.compare(currentPassword, req.user!.password_hash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Current password is incorrect.' });
+      const valid = await bcrypt.compare(currentPassword, req.user!.password_hash);
+      if (!valid) {
+        return res.status(401).json({ error: 'Current password is incorrect.' });
+      }
+      const pErr = validatePassword(newPassword);
+      if (pErr) return res.status(400).json({ error: pErr });
+
+      const hash = await bcrypt.hash(newPassword, 12);
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, req.user!.id);
+      return res.json({ message: 'Password updated successfully.' });
+    } catch {
+      return res.status(500).json({ error: 'Unable to update password right now.' });
     }
-    const pErr = validatePassword(newPassword);
-    if (pErr) return res.status(400).json({ error: pErr });
-
-    const hash = await bcrypt.hash(newPassword, 12);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, req.user!.id);
-    return res.json({ message: 'Password updated successfully.' });
   });
 
   router.post('/account/2fa/setup', auth.requireAuth, async (req: AuthedRequest, res) => {
-    const secret = speakeasy.generateSecret({
-      name: `TigerCloud Panel (${req.user!.email})`,
-      issuer: 'TigerCloud Panel',
-      length: 20,
-    });
+    try {
+      const secret = speakeasy.generateSecret({
+        name: `TigerCloud Panel (${req.user!.email})`,
+        issuer: 'TigerCloud Panel',
+        length: 20,
+      });
 
-    db.prepare('UPDATE users SET totp_temp_secret = ? WHERE id = ?').run(secret.base32, req.user!.id);
-    const qrDataUrl = await QRCode.toDataURL(secret.otpauth_url ?? '');
+      db.prepare('UPDATE users SET totp_temp_secret = ? WHERE id = ?').run(secret.base32, req.user!.id);
+      const qrDataUrl = await QRCode.toDataURL(secret.otpauth_url ?? '');
 
-    return res.json({
-      secret: secret.base32,
-      otpauthUrl: secret.otpauth_url,
-      qrDataUrl,
-    });
+      return res.json({
+        secret: secret.base32,
+        otpauthUrl: secret.otpauth_url,
+        qrDataUrl,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Unable to initialize 2FA setup.' });
+    }
   });
 
   router.post('/account/2fa/enable', auth.requireAuth, (req: AuthedRequest, res) => {
-    const code = String(req.body?.code ?? '').replace(/\s+/g, '');
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
+    try {
+      const code = String(req.body?.code ?? '').replace(/\s+/g, '');
+      const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
 
-    if (!fresh.totp_temp_secret) {
-      return res.status(400).json({ error: 'Initiate 2FA setup first to generate a secret.' });
+      if (!fresh?.totp_temp_secret) {
+        return res.status(400).json({ error: 'Initiate 2FA setup first to generate a secret.' });
+      }
+
+      const ok = speakeasy.totp.verify({
+        secret: fresh.totp_temp_secret,
+        encoding: 'base32',
+        token: code,
+        window: 2,
+      });
+      if (!ok) {
+        return res.status(400).json({ error: 'Invalid 6-digit verification code. Check your authenticator app.' });
+      }
+
+      db.prepare('UPDATE users SET totp_enabled = 1, totp_secret = ?, totp_temp_secret = NULL WHERE id = ?').run(
+        fresh.totp_temp_secret,
+        fresh.id
+      );
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(fresh.id) as DbUser;
+      return res.json({ user: toPublicUser(updated), message: 'Two-factor authentication enabled.' });
+    } catch {
+      return res.status(500).json({ error: 'Unable to verify two-factor authentication code.' });
     }
-
-    const ok = speakeasy.totp.verify({
-      secret: fresh.totp_temp_secret,
-      encoding: 'base32',
-      token: code,
-      window: 2,
-    });
-    if (!ok) {
-      return res.status(400).json({ error: 'Invalid 6-digit verification code. Check your authenticator app.' });
-    }
-
-    db.prepare('UPDATE users SET totp_enabled = 1, totp_secret = ?, totp_temp_secret = NULL WHERE id = ?').run(
-      fresh.totp_temp_secret,
-      fresh.id
-    );
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(fresh.id) as DbUser;
-    return res.json({ user: toPublicUser(updated), message: 'Two-factor authentication enabled.' });
   });
 
   router.post('/account/2fa/disable', auth.requireAuth, async (req: AuthedRequest, res) => {
-    const password = String(req.body?.password ?? '');
-    const valid = await bcrypt.compare(password, req.user!.password_hash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Password is incorrect.' });
-    }
+    try {
+      const password = String(req.body?.password ?? '');
+      const valid = await bcrypt.compare(password, req.user!.password_hash);
+      if (!valid) {
+        return res.status(401).json({ error: 'Password is incorrect.' });
+      }
 
-    db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_temp_secret = NULL WHERE id = ?').run(
-      req.user!.id
-    );
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
-    return res.json({ user: toPublicUser(updated), message: 'Two-factor authentication disabled.' });
+      db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_temp_secret = NULL WHERE id = ?').run(
+        req.user!.id
+      );
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as DbUser;
+      return res.json({ user: toPublicUser(updated), message: 'Two-factor authentication disabled.' });
+    } catch {
+      return res.status(500).json({ error: 'Unable to disable two-factor authentication.' });
+    }
   });
 
   router.get('/account/api-keys', auth.requireAuth, (req: AuthedRequest, res) => {
-    const keys = db
-      .prepare(
-        `SELECT id, identifier, description, allowed_ips, last_used_at, created_at
-         FROM api_keys
-         WHERE user_id = ?
-         ORDER BY id DESC`
-      )
-      .all(req.user!.id);
-    return res.json({ keys });
+    try {
+      const keys = db
+        .prepare(
+          `SELECT id, identifier, description, allowed_ips, last_used_at, created_at
+           FROM api_keys
+           WHERE user_id = ?
+           ORDER BY id DESC`
+        )
+        .all(req.user!.id);
+      return res.json({ keys });
+    } catch {
+      return res.status(500).json({ error: 'Unable to load API keys.' });
+    }
   });
 
   router.post('/account/api-keys', auth.requireAuth, (req: AuthedRequest, res) => {
-    const description = String(req.body?.description ?? '').trim();
-    const allowedIps = String(req.body?.allowed_ips ?? '').trim().slice(0, 240);
+    try {
+      const description = String(req.body?.description ?? '').trim();
+      const allowedIps = String(req.body?.allowed_ips ?? '').trim().slice(0, 240);
 
-    if (description.length < 2 || description.length > 80) {
-      return res.status(400).json({ error: 'Description must be between 2 and 80 characters.' });
+      if (description.length < 2 || description.length > 80) {
+        return res.status(400).json({ error: 'Description must be between 2 and 80 characters.' });
+      }
+
+      const { fullKey, identifier, keyHash } = generateClientApiKey();
+      const result = db
+        .prepare(
+          `INSERT INTO api_keys (user_id, identifier, key_hash, description, allowed_ips)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(req.user!.id, identifier, keyHash, description, allowedIps);
+
+      const created = db
+        .prepare('SELECT id, identifier, description, allowed_ips, last_used_at, created_at FROM api_keys WHERE id = ?')
+        .get(Number(result.lastInsertRowid));
+
+      return res.status(201).json({
+        apiKey: created,
+        plainTextToken: fullKey,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Unable to generate API key.' });
     }
-
-    const { fullKey, identifier, keyHash } = generateClientApiKey();
-    const result = db
-      .prepare(
-        `INSERT INTO api_keys (user_id, identifier, key_hash, description, allowed_ips)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(req.user!.id, identifier, keyHash, description, allowedIps);
-
-    const created = db
-      .prepare('SELECT id, identifier, description, allowed_ips, last_used_at, created_at FROM api_keys WHERE id = ?')
-      .get(Number(result.lastInsertRowid));
-
-    return res.status(201).json({
-      apiKey: created,
-      plainTextToken: fullKey,
-    });
   });
 
   router.delete('/account/api-keys/:keyId', auth.requireAuth, (req: AuthedRequest, res) => {
-    const keyId = Number(req.params.keyId);
-    if (!Number.isInteger(keyId)) return res.status(400).json({ error: 'Invalid API key ID.' });
+    try {
+      const keyId = Number(req.params.keyId);
+      if (!Number.isInteger(keyId)) return res.status(400).json({ error: 'Invalid API key ID.' });
 
-    const info = db.prepare('DELETE FROM api_keys WHERE id = ? AND user_id = ?').run(keyId, req.user!.id);
-    if (info.changes === 0) return res.status(404).json({ error: 'API key not found.' });
-    return res.json({ deletedId: keyId });
+      const info = db.prepare('DELETE FROM api_keys WHERE id = ? AND user_id = ?').run(keyId, req.user!.id);
+      if (info.changes === 0) return res.status(404).json({ error: 'API key not found.' });
+      return res.json({ deletedId: keyId });
+    } catch {
+      return res.status(500).json({ error: 'Unable to delete API key.' });
+    }
   });
 
   return router;

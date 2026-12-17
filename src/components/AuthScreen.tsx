@@ -41,8 +41,8 @@ export function AuthScreen({ mode, onSwitchMode, onAuthenticated }: AuthScreenPr
         if (!mounted) return;
         setRequiresFirstOwner(res.requiresFirstOwner);
         setRegistrationEnabled(res.registrationEnabled !== false);
-        if (res.panelName?.trim()) setPanelName(res.panelName.trim());
-        if (res.panelLogoUrl?.trim()) setPanelLogoUrl(res.panelLogoUrl.trim());
+        setPanelName(res.panelName?.trim() || 'TigerCloud Panel');
+        setPanelLogoUrl(res.panelLogoUrl?.trim() || '');
         try {
           if (!localStorage.getItem('tigercloud_theme') && res.defaultTheme) {
             adoptServerTheme(res.defaultTheme);

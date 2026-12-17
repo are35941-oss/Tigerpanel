@@ -178,7 +178,11 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
 
   const sendToPanel = (payload: Record<string, unknown>) => {
     if (!stopped && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // Ignore transient write errors on closing WebSocket
+      }
     }
   };
 
@@ -682,6 +686,17 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
   });
 
   daemonInboundWss.on('connection', (clientSock, req) => {
+    clientSock.on('error', () => {});
+    const safeClientSend = (payload: Record<string, unknown>) => {
+      if (clientSock.readyState === WebSocket.OPEN) {
+        try {
+          clientSock.send(JSON.stringify(payload));
+        } catch {
+          // Ignore closed socket
+        }
+      }
+    };
+
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     let queryToken = '';
@@ -693,33 +708,35 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
     }
 
     if (!safeTokenEqual(bearer || queryToken, config.nodeToken)) {
-      clientSock.send(JSON.stringify({ type: 'error', message: 'Invalid daemon token.' }));
-      clientSock.close(1008, 'Unauthorized');
+      safeClientSend({ type: 'error', message: 'Invalid daemon token.' });
+      try {
+        clientSock.close(1008, 'Unauthorized');
+      } catch {
+        // ignore
+      }
       return;
     }
 
     const cf = cloudflared.getStatus();
-    clientSock.send(
-      JSON.stringify({
-        type: 'daemon_ready',
-        nodeSlug: config.nodeSlug,
-        daemonPort: config.daemonPort,
-        hostname: os.hostname(),
-        dockerAvailable,
-        runningContainers: managed.size,
-        cloudflared: {
-          active: cf.active,
-          status: cf.status,
-          binaryInstalled: cf.binaryInstalled,
-        },
-      })
-    );
+    safeClientSend({
+      type: 'daemon_ready',
+      nodeSlug: config.nodeSlug,
+      daemonPort: config.daemonPort,
+      hostname: os.hostname(),
+      dockerAvailable,
+      runningContainers: managed.size,
+      cloudflared: {
+        active: cf.active,
+        status: cf.status,
+        binaryInstalled: cf.binaryInstalled,
+      },
+    });
 
     clientSock.on('message', (raw) => {
       try {
         const msg = JSON.parse(String(raw));
         if (msg.type === 'ping') {
-          clientSock.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          safeClientSend({ type: 'pong', ts: Date.now() });
         } else if (msg.type === 'power') {
           handlePowerCommand(msg).catch((err) => console.error(`[Daemon:${config.nodeSlug}] Inbound WS power error:`, err));
         } else if (msg.type === 'command') {

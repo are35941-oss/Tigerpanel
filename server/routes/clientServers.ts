@@ -29,6 +29,15 @@ import {
 } from '../security';
 import type { TunnelManager } from '../tunnels';
 
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export function createClientServersRouter(
   runtime: ServerRuntimeManager,
   tunnels: TunnelManager,
@@ -123,8 +132,8 @@ export function createClientServersRouter(
         nodeConnected: live.nodeConnected,
         engineMode: live.engineMode,
         activeTunnel: tunnel,
-        egg_variables: eggDef ? JSON.parse(eggDef.variables_json || '[]') : [],
-        egg_docker_images: eggDef ? JSON.parse(eggDef.docker_images_json || '[]') : [srv.docker_image],
+        egg_variables: eggDef ? safeJsonParse(eggDef.variables_json, []) : [],
+        egg_docker_images: eggDef ? safeJsonParse(eggDef.docker_images_json, [srv.docker_image]) : [srv.docker_image],
         egg_startup_template: eggDef?.startup_command ?? '',
       },
     });
@@ -657,7 +666,7 @@ export function createClientServersRouter(
 
     const subusers = rows.map((r) => ({
       ...r,
-      permissions: JSON.parse(r.permissions_json || '[]'),
+      permissions: safeJsonParse(r.permissions_json, []),
     }));
     return res.json({ subusers, availablePermissions: ALL_SUBUSER_PERMISSIONS });
   });
@@ -954,7 +963,7 @@ export function createClientServersRouter(
               String(v ?? '').slice(0, 400),
             ])
           )
-        : JSON.parse(srv.env_vars_json || '{}');
+        : safeJsonParse<Record<string, string>>(srv.env_vars_json, {});
 
     const serverJar = String(req.body?.server_jar ?? envVars.SERVER_JARFILE ?? srv.server_jar).trim().slice(0, 120);
     const startupFlags = String(req.body?.startup_flags ?? envVars.STARTUP_FLAGS ?? srv.startup_flags).trim().slice(0, 600);

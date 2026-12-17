@@ -67,16 +67,20 @@ export class TunnelManager {
     publicAddress: string,
     claimUrl: string
   ) {
-    db.prepare(
-      `INSERT INTO server_tunnels (server_id, provider, auth_token, public_address, claim_url, updated_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(server_id) DO UPDATE SET
-         provider = excluded.provider,
-         auth_token = excluded.auth_token,
-         public_address = excluded.public_address,
-         claim_url = excluded.claim_url,
-         updated_at = datetime('now')`
-    ).run(serverId, provider, authToken, publicAddress, claimUrl);
+    try {
+      db.prepare(
+        `INSERT INTO server_tunnels (server_id, provider, auth_token, public_address, claim_url, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(server_id) DO UPDATE SET
+           provider = excluded.provider,
+           auth_token = excluded.auth_token,
+           public_address = excluded.public_address,
+           claim_url = excluded.claim_url,
+           updated_at = datetime('now')`
+      ).run(serverId, provider, authToken, publicAddress, claimUrl);
+    } catch {
+      // Ignore SQLite errors if server was deleted or DB closing
+    }
   }
 
   public getTunnelStatus(serverId: number): TunnelStatus {
@@ -95,9 +99,14 @@ export class TunnelManager {
       };
     }
 
-    const row = db
-      .prepare('SELECT provider, public_address, claim_url FROM server_tunnels WHERE server_id = ?')
-      .get(serverId) as { provider: TunnelProvider; public_address: string; claim_url: string } | undefined;
+    let row: { provider: TunnelProvider; public_address: string; claim_url: string } | undefined;
+    try {
+      row = db
+        .prepare('SELECT provider, public_address, claim_url FROM server_tunnels WHERE server_id = ?')
+        .get(serverId) as { provider: TunnelProvider; public_address: string; claim_url: string } | undefined;
+    } catch {
+      row = undefined;
+    }
 
     return {
       serverId,
@@ -230,9 +239,13 @@ export class TunnelManager {
       const current = this.active.get(serverId);
       if (current && current.proc === proc) {
         this.active.delete(serverId);
-        db.prepare("UPDATE server_tunnels SET public_address = '', updated_at = datetime('now') WHERE server_id = ?").run(
-          serverId
-        );
+        try {
+          db.prepare("UPDATE server_tunnels SET public_address = '', updated_at = datetime('now') WHERE server_id = ?").run(
+            serverId
+          );
+        } catch {
+          // Ignore DB error on close
+        }
         onLog?.(`[Tunnel:${provider}] Tunnel process exited (code ${code ?? 0}).`);
       }
     });
@@ -260,9 +273,13 @@ export class TunnelManager {
         // Ignore already-exited
       }
     }
-    db.prepare("UPDATE server_tunnels SET public_address = '', updated_at = datetime('now') WHERE server_id = ?").run(
-      serverId
-    );
+    try {
+      db.prepare("UPDATE server_tunnels SET public_address = '', updated_at = datetime('now') WHERE server_id = ?").run(
+        serverId
+      );
+    } catch {
+      // Ignore DB error on stop
+    }
   }
 
   public shutdown(): void {

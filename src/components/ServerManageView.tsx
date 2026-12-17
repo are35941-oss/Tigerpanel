@@ -11,12 +11,14 @@ import {
   Network,
   Puzzle,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Users,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { ServerItem, SubuserPermission, User } from '../types';
 import { useToast } from './ToastProvider';
+import { ServerAiBuilderTab } from './ServerAiBuilderTab';
 import { ServerBackupsTab } from './ServerBackupsTab';
 import { ServerConsoleTab } from './ServerConsoleTab';
 import { ServerDatabasesTab } from './ServerDatabasesTab';
@@ -40,6 +42,7 @@ type ServerTab =
   | 'files'
   | 'versions'
   | 'plugins'
+  | 'ai'
   | 'databases'
   | 'schedules'
   | 'users'
@@ -114,6 +117,7 @@ export function ServerManageView({ serverId, token, user, onBack }: ServerManage
     { id: 'files', label: 'Files', icon: FolderTree, perm: 'files.read' },
     { id: 'versions', label: 'Versions', icon: Layers, perm: 'files.write' },
     { id: 'plugins', label: 'Plugins', icon: Puzzle, perm: 'files.write' },
+    { id: 'ai', label: 'AI Builder', icon: Sparkles, perm: 'files.write' },
     { id: 'databases', label: 'Databases', icon: Database, perm: 'database.manage' },
     { id: 'schedules', label: 'Schedules', icon: CalendarClock, perm: 'schedule.manage' },
     { id: 'users', label: 'Users', icon: Users, perm: 'subuser.manage' },
@@ -216,6 +220,15 @@ export function ServerManageView({ serverId, token, user, onBack }: ServerManage
         <ServerVersionsTab server={server} token={token} onServerUpdated={fetchServer} />
       )}
       {activeTab === 'plugins' && <ServerPluginsTab server={server} token={token} />}
+      {activeTab === 'ai' && (
+        <ServerAiBuilderTab
+          server={server}
+          user={user}
+          token={token}
+          onServerUpdated={fetchServer}
+          onSwitchToConsole={() => setActiveTab('console')}
+        />
+      )}
       {activeTab === 'databases' && <ServerDatabasesTab server={server} token={token} />}
       {activeTab === 'schedules' && <ServerSchedulesTab server={server} token={token} />}
       {activeTab === 'users' && <ServerUsersTab server={server} token={token} />}

@@ -5,6 +5,16 @@ import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
 import {
+  AiProviderType,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
+  fetchAvailableAiModels,
+  getStoredAiConfig,
+  testAiConnection,
+  validateExternalAiBaseUrl,
+} from '../aiBuilder';
+import {
   db,
   DbDatabaseHost,
   DbEgg,
@@ -27,6 +37,16 @@ import {
 } from '../db';
 import type { AuthedRequest } from '../middleware';
 import type { ServerRuntimeManager } from '../runtime';
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 import {
   buildStartupCommand,
   canDeleteUser,
@@ -541,10 +561,10 @@ export function createAdminRouter(
         .map((e) => ({
           ...e,
           stop_command: e.stop_command || 'stop',
-          log_config: JSON.parse(e.log_config_json || '{}'),
-          docker_images: JSON.parse(e.docker_images_json || '[]'),
-          variables: JSON.parse(e.variables_json || '[]'),
-          config_files: JSON.parse(e.config_files_json || '{}'),
+          log_config: safeJsonParse(e.log_config_json, {}),
+          docker_images: safeJsonParse(e.docker_images_json, []),
+          variables: safeJsonParse(e.variables_json, []),
+          config_files: safeJsonParse(e.config_files_json, {}),
         })),
     }));
 
@@ -625,7 +645,7 @@ export function createAdminRouter(
     const description = String(req.body?.description ?? existing.description).trim();
     const dockerImagesArr: string[] = Array.isArray(req.body?.docker_images)
       ? req.body.docker_images.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
-      : JSON.parse(existing.docker_images_json || '[]');
+      : safeJsonParse<string[]>(existing.docker_images_json, []);
     const dockerImage = String(req.body?.docker_image ?? dockerImagesArr[0] ?? existing.docker_image).trim();
     const finalImages = dockerImagesArr.length ? dockerImagesArr : [dockerImage];
     if (!finalImages.includes(dockerImage)) finalImages.unshift(dockerImage);
@@ -675,10 +695,10 @@ export function createAdminRouter(
       egg: {
         ...updated,
         stop_command: updated.stop_command || 'stop',
-        log_config: JSON.parse(updated.log_config_json || '{}'),
-        docker_images: JSON.parse(updated.docker_images_json || '[]'),
-        variables: JSON.parse(updated.variables_json || '[]'),
-        config_files: JSON.parse(updated.config_files_json || '{}'),
+        log_config: safeJsonParse(updated.log_config_json, {}),
+        docker_images: safeJsonParse(updated.docker_images_json, []),
+        variables: safeJsonParse(updated.variables_json, []),
+        config_files: safeJsonParse(updated.config_files_json, {}),
       },
     });
   });
@@ -688,7 +708,7 @@ export function createAdminRouter(
     const egg = db.prepare('SELECT * FROM eggs WHERE id = ?').get(id) as DbEgg | undefined;
     if (!egg) return res.status(404).json({ error: 'Egg not found.' });
 
-    const dockerImages = JSON.parse(egg.docker_images_json || '[]') as string[];
+    const dockerImages = safeJsonParse<string[]>(egg.docker_images_json, []);
     const dockerMap: Record<string, string> = {};
     for (const img of dockerImages.length ? dockerImages : [egg.docker_image]) {
       dockerMap[img] = img;
@@ -709,7 +729,7 @@ export function createAdminRouter(
         logs: egg.log_config_json || '{}',
         stop: egg.stop_command || 'stop',
       },
-      variables: JSON.parse(egg.variables_json || '[]'),
+      variables: safeJsonParse(egg.variables_json, []),
     };
     return res.json(ptdlJson);
   });
@@ -889,7 +909,7 @@ export function createAdminRouter(
       }
 
       const dockerImage = String(req.body?.docker_image ?? eggDef.docker_image).trim();
-      const vars = JSON.parse(eggDef.variables_json || '[]') as Array<{ env_variable: string; default_value: string }>;
+      const vars = safeJsonParse<Array<{ env_variable: string; default_value: string }>>(eggDef.variables_json, []);
       const envVars: Record<string, string> = {};
       for (const v of vars) envVars[v.env_variable] = v.default_value;
 
@@ -1382,7 +1402,7 @@ export function createAdminRouter(
       id: r.id,
       identifier: r.identifier,
       memo: r.memo,
-      permissions: normalizeApplicationApiPermissions(JSON.parse(r.permissions_json || '{}')),
+      permissions: normalizeApplicationApiPermissions(safeJsonParse(r.permissions_json, {})),
       last_used_at: r.last_used_at,
       created_at: r.created_at,
       creator_username: r.creator_username,
@@ -1677,6 +1697,7 @@ export function createAdminRouter(
     const cfToken = getPanelSetting('panel_cloudflared_token');
     const smtpPass = getPanelSetting('smtp_password');
     const defaultPortRaw = Number(getPanelSetting('default_daemon_port'));
+    const aiCfg = getStoredAiConfig();
     return {
       // General
       panel_name: getPanelSetting('panel_name') || 'TigerCloud Panel',
@@ -1698,6 +1719,14 @@ export function createAdminRouter(
       has_cloudflared_token: cfToken.length > 0,
       cloudflared_token_preview: maskSecretToken(cfToken),
       cloudflared: runtime.panelCloudflared.getStatus(),
+      // AI & SMP Builder (never exposes full API key)
+      ai_enabled: aiCfg.enabled,
+      ai_provider: aiCfg.provider,
+      ai_model: aiCfg.model,
+      ai_base_url: aiCfg.baseUrl,
+      has_ai_api_key: aiCfg.configured,
+      ai_api_key_preview: maskSecretToken(aiCfg.apiKey),
+      ai_last_tested_ok: aiCfg.lastTestedOk,
     };
   };
 
@@ -1715,7 +1744,10 @@ export function createAdminRouter(
     if (req.body?.panel_logo_url !== undefined) {
       const logoUrl = String(req.body.panel_logo_url).trim();
       if (!validateLogoUrl(logoUrl)) {
-        return res.status(400).json({ error: 'Panel Logo URL must start with https://, http://, or /.' });
+        return res.status(400).json({
+          error:
+            'Panel Icon must be an uploaded PNG, JPG, WebP, GIF, or ICO image (under 512 KB) or a valid https://, http://, or / URL.',
+        });
       }
       setPanelSetting('panel_logo_url', logoUrl);
     }
@@ -1796,7 +1828,151 @@ export function createAdminRouter(
       runtime.panelCloudflared.start(nextToken);
     }
 
+    // AI & SMP Builder Tab
+    if (req.body?.ai_provider !== undefined) {
+      const prov = String(req.body.ai_provider).trim().toLowerCase();
+      setPanelSetting('ai_provider', prov === 'openai' ? 'openai' : 'gemini');
+    }
+    if (req.body?.ai_base_url !== undefined) {
+      const check = validateExternalAiBaseUrl(String(req.body.ai_base_url));
+      if (!check.valid) {
+        return res.status(400).json({ error: check.error || 'Invalid AI Base URL.' });
+      }
+      setPanelSetting('ai_base_url', check.normalized || DEFAULT_OPENAI_BASE_URL);
+    }
+    if (req.body?.ai_model !== undefined) {
+      const model = String(req.body.ai_model).trim().slice(0, 120);
+      if (model && !/^[a-zA-Z0-9._:/-]+$/.test(model)) {
+        return res.status(400).json({ error: 'Model name contains invalid characters.' });
+      }
+      setPanelSetting('ai_model', model);
+    }
+    if (req.body?.clear_ai_api_key === true) {
+      setPanelSetting('ai_api_key', '');
+      setPanelSetting('ai_enabled', 'false');
+      setPanelSetting('ai_last_tested_ok', 'false');
+    } else if (typeof req.body?.ai_api_key === 'string' && req.body.ai_api_key.trim().length > 0) {
+      const nextKey = req.body.ai_api_key.trim();
+      if (nextKey.length < 8 || nextKey.length > 512 || /[\r\n\0\s]/.test(nextKey)) {
+        return res.status(400).json({ error: 'Invalid AI API Key format.' });
+      }
+      setPanelSetting('ai_api_key', nextKey);
+      setPanelSetting('ai_last_tested_ok', 'false');
+    }
+    if (req.body?.ai_enabled !== undefined) {
+      const wantEnabled = Boolean(req.body.ai_enabled);
+      const storedKey = getPanelSetting('ai_api_key').trim();
+      if (wantEnabled && !storedKey) {
+        return res.status(400).json({ error: 'Save an AI API Key before enabling the AI SMP Builder.' });
+      }
+      setPanelSetting('ai_enabled', wantEnabled && storedKey.length > 0 ? 'true' : 'false');
+    }
+
     return res.json({ settings: serializePanelSettings() });
+  });
+
+  router.post('/settings/ai/models', async (req, res) => {
+    const provRaw = String(req.body?.ai_provider ?? (getPanelSetting('ai_provider') || 'gemini')).trim().toLowerCase();
+    const provider: AiProviderType = provRaw === 'openai' ? 'openai' : 'gemini';
+
+    const baseUrlRaw =
+      req.body?.ai_base_url !== undefined
+        ? String(req.body.ai_base_url)
+        : getPanelSetting('ai_base_url') || DEFAULT_OPENAI_BASE_URL;
+    const baseCheck = validateExternalAiBaseUrl(baseUrlRaw);
+    if (!baseCheck.valid) {
+      return res.status(400).json({ ok: false, error: baseCheck.error || 'Invalid AI Base URL.' });
+    }
+    const baseUrl = baseCheck.normalized || DEFAULT_OPENAI_BASE_URL;
+
+    const submittedKey = typeof req.body?.ai_api_key === 'string' ? req.body.ai_api_key.trim() : '';
+    const apiKey = submittedKey || getPanelSetting('ai_api_key').trim();
+    if (!apiKey) {
+      return res.status(400).json({ ok: false, error: 'Enter or save an AI API Key first to fetch models.' });
+    }
+    if (submittedKey && (submittedKey.length < 8 || submittedKey.length > 512 || /[\r\n\0\s]/.test(submittedKey))) {
+      return res.status(400).json({ ok: false, error: 'Invalid AI API Key format.' });
+    }
+
+    try {
+      const models = await fetchAvailableAiModels({ provider, apiKey, baseUrl });
+      return res.json({
+        ok: true,
+        provider,
+        models,
+        count: models.length,
+      });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to fetch AI models from API key.',
+      });
+    }
+  });
+
+  router.post('/settings/ai/test', async (req, res) => {
+    const provRaw = String(req.body?.ai_provider ?? (getPanelSetting('ai_provider') || 'gemini')).trim().toLowerCase();
+    const provider: AiProviderType = provRaw === 'openai' ? 'openai' : 'gemini';
+
+    const baseUrlRaw =
+      req.body?.ai_base_url !== undefined
+        ? String(req.body.ai_base_url)
+        : getPanelSetting('ai_base_url') || DEFAULT_OPENAI_BASE_URL;
+    const baseCheck = validateExternalAiBaseUrl(baseUrlRaw);
+    if (!baseCheck.valid) {
+      return res.status(400).json({ ok: false, error: baseCheck.error || 'Invalid AI Base URL.' });
+    }
+    const baseUrl = baseCheck.normalized || DEFAULT_OPENAI_BASE_URL;
+
+    const rawModel =
+      req.body?.ai_model !== undefined ? String(req.body.ai_model).trim() : getPanelSetting('ai_model').trim();
+    const model = rawModel || (provider === 'openai' ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL);
+    if (!/^[a-zA-Z0-9._:/-]{1,120}$/.test(model)) {
+      return res.status(400).json({ ok: false, error: 'Model name contains invalid characters.' });
+    }
+
+    const submittedKey = typeof req.body?.ai_api_key === 'string' ? req.body.ai_api_key.trim() : '';
+    const apiKey = submittedKey || getPanelSetting('ai_api_key').trim();
+    if (!apiKey) {
+      return res.status(400).json({ ok: false, error: 'Enter an AI API Key before saving and testing.' });
+    }
+    if (submittedKey && (submittedKey.length < 8 || submittedKey.length > 512 || /[\r\n\0\s]/.test(submittedKey))) {
+      return res.status(400).json({ ok: false, error: 'Invalid AI API Key format.' });
+    }
+
+    setPanelSetting('ai_provider', provider);
+    setPanelSetting('ai_model', model);
+    setPanelSetting('ai_base_url', baseUrl);
+    if (submittedKey) {
+      setPanelSetting('ai_api_key', submittedKey);
+    }
+
+    try {
+      const result = await testAiConnection({ provider, apiKey, model, baseUrl });
+      const models = await fetchAvailableAiModels({ provider, apiKey, baseUrl }).catch(() => []);
+      setPanelSetting('ai_last_tested_ok', 'true');
+      const enableAfterTest = req.body?.ai_enabled === undefined ? true : Boolean(req.body.ai_enabled);
+      setPanelSetting('ai_enabled', enableAfterTest ? 'true' : 'false');
+      return res.json({
+        ok: true,
+        message: result.message,
+        model: result.model,
+        latencyMs: result.latencyMs,
+        models,
+        settings: serializePanelSettings(),
+      });
+    } catch (err: unknown) {
+      setPanelSetting('ai_last_tested_ok', 'false');
+      if (req.body?.ai_enabled === false) {
+        setPanelSetting('ai_enabled', 'false');
+      }
+      const msg = err instanceof Error ? err.message : 'AI connection check failed.';
+      return res.status(400).json({
+        ok: false,
+        error: msg,
+        settings: serializePanelSettings(),
+      });
+    }
   });
 
   router.post('/settings/mail/test', async (req: AuthedRequest, res) => {
