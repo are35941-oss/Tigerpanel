@@ -655,16 +655,26 @@ export async function startDaemonAgent(overrides?: Partial<DaemonConfig>): Promi
   if (bindResult.boundPort !== null) {
     config.daemonPort = bindResult.boundPort;
     console.log(
-      `[TigerCloud Daemon:${config.nodeSlug}] Node Daemon listening on Port ${config.daemonPort} (Ready for subdomain:${config.daemonPort} or Cloudflared Tunnel)`
+      `[TigerCloud Daemon:${config.nodeSlug}] Node Daemon listening on http://0.0.0.0:${config.daemonPort} (Ready for subdomain:${config.daemonPort} or Cloudflared Tunnel)`
     );
     console.log(
       `[TigerCloud Daemon:${config.nodeSlug}] HTTP/WS endpoint: http://0.0.0.0:${config.daemonPort} | Volumes: ${config.volumesDir}`
     );
   } else {
-    console.warn(
-      `[TigerCloud Daemon:${config.nodeSlug}] HTTP/WS listener starting at Port ${config.daemonPort} could not bind (${bindResult.error || 'unknown'}); outbound WebSocket to Panel remains active.`
+    console.error(
+      `[TigerCloud Daemon:${config.nodeSlug}] Port ${config.daemonPort} bind warning (${bindResult.error || 'EADDRINUSE'}); outbound WebSocket to Panel remains active.`
     );
   }
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[TigerCloud Daemon:${config.nodeSlug}] ERROR: Daemon port ${config.daemonPort} is already in use (EADDRINUSE).`
+      );
+      return;
+    }
+    console.error(`[TigerCloud Daemon:${config.nodeSlug}] HTTP server error:`, err);
+  });
 
   const daemonInboundWss = new WebSocketServer({ server: httpServer, path: '/ws' });
   daemonInboundWss.on('error', (err) => {

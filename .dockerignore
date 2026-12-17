@@ -2,7 +2,6 @@ node_modules
 dist
 build
 .git
-.gitignore
 data
 Tiger_God*
 *.db
@@ -12,6 +11,7 @@ Tiger_God*
 *.sqlite-shm
 *.sqlite-wal
 *.log
+core.[0-9]*
 .env
 .env.*
 !.env.example

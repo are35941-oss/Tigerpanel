@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { determineInitialRole, ThemeId, UserRole, validateTheme } from './security';
 
@@ -239,13 +240,46 @@ ensureDir(BACKUPS_FS_ROOT);
 const dbFilePath = process.env.DATABASE_PATH
   ? path.resolve(process.cwd(), process.env.DATABASE_PATH)
   : path.join(DATA_ROOT, 'tigercloud.db');
-ensureDir(path.dirname(dbFilePath));
 
-export const db = new Database(dbFilePath);
+function openDatabaseWithFallback(filePath: string): Database.Database {
+  try {
+    ensureDir(path.dirname(filePath));
+    return new Database(filePath);
+  } catch (err) {
+    console.error(`[TigerCloud DB] Failed to open SQLite database at ${filePath}:`, err);
+    const fallbackPath = path.join(os.tmpdir(), 'tigercloud-fallback.db');
+    try {
+      console.warn(`[TigerCloud DB] Falling back to temporary SQLite database at ${fallbackPath}`);
+      return new Database(fallbackPath);
+    } catch (fallbackErr) {
+      console.error('[TigerCloud DB] Falling back to in-memory SQLite database:', fallbackErr);
+      return new Database(':memory:');
+    }
+  }
+}
+
+export const db = openDatabaseWithFallback(dbFilePath);
 try {
-  db.pragma('journal_mode = WAL');
+  // Disable memory-mapped I/O so LXC/overlayfs/FUSE container filesystems never raise SIGBUS
+  db.pragma('mmap_size = 0');
+} catch {
+  // Ignore if unsupported
+}
+try {
+  db.pragma('busy_timeout = 5000');
+} catch {
+  // Ignore if unsupported
+}
+const desiredJournal = String(process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
+try {
+  db.pragma(`journal_mode = ${desiredJournal === 'DELETE' ? 'DELETE' : 'WAL'}`);
 } catch (err) {
-  console.warn('[TigerCloud DB] WAL pragma warning (continuing with default journal mode):', err);
+  console.warn('[TigerCloud DB] WAL pragma warning (falling back to DELETE journal mode):', err);
+  try {
+    db.pragma('journal_mode = DELETE');
+  } catch {
+    // Continue with SQLite default
+  }
 }
 try {
   db.pragma('foreign_keys = ON');

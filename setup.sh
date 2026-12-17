@@ -390,7 +390,7 @@ bootstrap_dependencies() {
       echo -e "${CYAN}[*] Installing & updating core system dependencies...${NC}"
       run_privileged apt-get install -y \
         curl wget ca-certificates gnupg build-essential python3 git sqlite3 \
-        tar gzip unzip openssl openssh-client iproute2 procps || true
+        tar gzip unzip openssl openssh-client iproute2 procps psmisc || true
     else
       echo -e "${GOLD}[!] Non-root environment without sudo — skipping system APT updates.${NC}"
     fi
@@ -398,13 +398,13 @@ bootstrap_dependencies() {
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
       echo -e "${CYAN}[*] Updating DNF packages and installing dependencies...${NC}"
       run_privileged dnf update -y || true
-      run_privileged dnf install -y curl wget ca-certificates gcc-c++ make python3 git sqlite tar gzip unzip openssl openssh-clients iproute procps-ng || true
+      run_privileged dnf install -y curl wget ca-certificates gcc-c++ make python3 git sqlite tar gzip unzip openssl openssh-clients iproute procps-ng psmisc || true
     fi
   elif command -v apk >/dev/null 2>&1; then
     if [[ "${EUID}" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
       echo -e "${CYAN}[*] Updating Alpine APK packages and installing dependencies...${NC}"
       run_privileged apk update && run_privileged apk upgrade || true
-      run_privileged apk add --no-cache bash curl wget ca-certificates build-base python3 git sqlite tar gzip unzip openssl openssh-client iproute2 procps || true
+      run_privileged apk add --no-cache bash curl wget ca-certificates build-base python3 git sqlite tar gzip unzip openssl openssh-client iproute2 procps psmisc || true
     fi
   fi
 
@@ -595,9 +595,95 @@ EOF
   fi
 }
 
+free_port() {
+  local port="$1"
+  if ! [[ "${port}" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  if command -v fuser >/dev/null 2>&1; then
+    run_privileged fuser -k "${port}/tcp" >/dev/null 2>&1 || true
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    local pids
+    pids="$(run_privileged lsof -t -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)"
+    if [[ -n "${pids}" ]]; then
+      # shellcheck disable=SC2086
+      run_privileged kill -9 ${pids} >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+verify_build_artifacts() {
+  local require_frontend="${1:-true}"
+  if [[ "${require_frontend}" == "true" && ! -f "${APP_DIR}/dist/index.html" ]]; then
+    echo -e "${RED}[ERROR] Build failed: ${APP_DIR}/dist/index.html is missing. Stopping before PM2 startup.${NC}"
+    exit 1
+  fi
+  if [[ ! -f "${APP_DIR}/dist/server/server.mjs" ]]; then
+    echo -e "${RED}[ERROR] Build failed: ${APP_DIR}/dist/server/server.mjs is missing. Stopping before PM2 startup.${NC}"
+    exit 1
+  fi
+}
+
+prepare_node_runtime() {
+  cd "${APP_DIR}"
+  rm -f "${APP_DIR}"/core.[0-9]* 2>/dev/null || true
+  ulimit -c 0 2>/dev/null || true
+
+  if [[ -d "${APP_DIR}/node_modules/better-sqlite3" ]]; then
+    if ! node -e "import('better-sqlite3').then(({default:D})=>{const d=new D(':memory:');d.prepare('SELECT 1').get();d.close();}).catch(()=>process.exit(1))" >/dev/null 2>&1; then
+      echo -e "${GOLD}[!] Rebuilding better-sqlite3 native addon for Node $(node -v)...${NC}"
+      npm rebuild better-sqlite3 --build-from-source || npm rebuild better-sqlite3 || true
+    fi
+  fi
+}
+
 # ==============================================================================
-# Zero-Systemd Process Runner: PM2 (with ecosystem.config.js) + automatic nohup fallback
+# Zero-Systemd Process Runner: PM2 (compiled Node bundle) + automatic nohup fallback
 # ==============================================================================
+start_nohup_service() {
+  local PROC_NAME="$1"
+  local ENV_FILE="$2"
+  shift 2
+
+  mkdir -p "${RUN_DIR}"
+  local PID_FILE="${RUN_DIR}/${PROC_NAME}.pid"
+  local LOG_FILE="${RUN_DIR}/${PROC_NAME}.log"
+  local COMPILED_BIN="${APP_DIR}/dist/server/server.mjs"
+  local TSX_BIN="${APP_DIR}/node_modules/.bin/tsx"
+
+  if [[ -f "${PID_FILE}" ]]; then
+    local OLD_PID
+    OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+      kill "${OLD_PID}" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "${PID_FILE}"
+  fi
+
+  (
+    cd "${APP_DIR}"
+    ulimit -c 0 2>/dev/null || true
+    if [[ -n "${ENV_FILE}" && -f "${ENV_FILE}" ]]; then
+      set -a
+      # shellcheck disable=SC1090
+      source "${ENV_FILE}"
+      set +a
+    fi
+    if [[ -f "${COMPILED_BIN}" ]]; then
+      nohup env UV_THREADPOOL_SIZE=4 "$@" node "${COMPILED_BIN}" >>"${LOG_FILE}" 2>&1 &
+    else
+      nohup env UV_THREADPOOL_SIZE=4 "$@" "${TSX_BIN}" server.ts >>"${LOG_FILE}" 2>&1 &
+    fi
+    echo $! > "${PID_FILE}"
+  )
+  sleep 1
+  local NEW_PID
+  NEW_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  echo -e "${GREEN}[+] ${PROC_NAME} started in background (PID: ${NEW_PID:-unknown} · Log: ${LOG_FILE}).${NC}"
+}
+
 start_managed_service() {
   local PROC_NAME="$1"
   local ENV_FILE="$2"
@@ -607,7 +693,11 @@ start_managed_service() {
   mkdir -p "${RUN_DIR}"
   local PID_FILE="${RUN_DIR}/${PROC_NAME}.pid"
   local LOG_FILE="${RUN_DIR}/${PROC_NAME}.log"
+  local COMPILED_BIN="${APP_DIR}/dist/server/server.mjs"
   local TSX_BIN="${APP_DIR}/node_modules/.bin/tsx"
+
+  rm -f "${APP_DIR}"/core.[0-9]* 2>/dev/null || true
+  ulimit -c 0 2>/dev/null || true
 
   # Stop any prior nohup fallback process cleanly
   if [[ -f "${PID_FILE}" ]]; then
@@ -634,13 +724,22 @@ start_managed_service() {
     fi
 
     if [[ -n "${ECOSYSTEM_FILE}" ]]; then
-      if env "$@" pm2 start "${ECOSYSTEM_FILE}" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
+      if env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${ECOSYSTEM_FILE}" --only "${PROC_NAME}" --update-env >/dev/null 2>&1; then
         PM2_OK=true
       fi
     fi
 
     if [[ "${PM2_OK}" != "true" ]]; then
-      if env "$@" pm2 start "${TSX_BIN}" \
+      if [[ -f "${COMPILED_BIN}" ]]; then
+        if env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${COMPILED_BIN}" \
+          --name "${PROC_NAME}" \
+          --cwd "${APP_DIR}" \
+          --interpreter node \
+          --restart-delay 3000 \
+          --update-env >/dev/null 2>&1; then
+          PM2_OK=true
+        fi
+      elif env UV_THREADPOOL_SIZE=4 "$@" pm2 start "${TSX_BIN}" \
         --name "${PROC_NAME}" \
         --cwd "${APP_DIR}" \
         --interpreter none \
@@ -653,7 +752,7 @@ start_managed_service() {
 
     if [[ "${PM2_OK}" == "true" ]]; then
       pm2 save >/dev/null 2>&1 || true
-      echo -e "${GREEN}[+] ${PROC_NAME} is running under PM2 (logs: pm2 logs ${PROC_NAME}).${NC}"
+      echo -e "${GREEN}[+] ${PROC_NAME} launched under PM2 (logs: pm2 logs ${PROC_NAME}).${NC}"
       return 0
     fi
 
@@ -662,22 +761,64 @@ start_managed_service() {
     echo -e "${GOLD}[!] PM2 unavailable — starting ${PROC_NAME} via nohup background supervisor...${NC}"
   fi
 
-  # Fallback Supervisor: nohup background process (works in Proot, restricted Docker & Codespaces)
-  (
-    cd "${APP_DIR}"
-    if [[ -n "${ENV_FILE}" && -f "${ENV_FILE}" ]]; then
-      set -a
-      # shellcheck disable=SC1090
-      source "${ENV_FILE}"
-      set +a
+  start_nohup_service "${PROC_NAME}" "${ENV_FILE}" "$@"
+}
+
+verify_or_fallback_service() {
+  local PROC_NAME="$1"
+  local ENV_FILE="$2"
+  local HEALTH_URL="$3"
+  shift 3
+
+  echo -e "${CYAN}[*] Waiting 5s to verify ${PROC_NAME} stability...${NC}"
+  sleep 5
+
+  local PM2_STATUS_LINE=""
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 status || true
+    PM2_STATUS_LINE="$(pm2 jlist 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{const arr=JSON.parse(d);const p=arr.find(x=>x.name===process.argv[1]);console.log(p?.pm2_env?.status||'missing');}catch{console.log('unknown');}})" "${PROC_NAME}" 2>/dev/null || echo "unknown")"
+  fi
+
+  local attempts=0
+  local HEALTH_OK=false
+  while (( attempts < 5 )); do
+    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
+      HEALTH_OK=true
+      break
     fi
-    nohup env "$@" "${TSX_BIN}" server.ts >>"${LOG_FILE}" 2>&1 &
-    echo $! > "${PID_FILE}"
-  )
-  sleep 1
-  local NEW_PID
-  NEW_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
-  echo -e "${GREEN}[+] ${PROC_NAME} started in background (PID: ${NEW_PID:-unknown} · Log: ${LOG_FILE}).${NC}"
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+
+  if [[ "${HEALTH_OK}" == "true" && ( "${PM2_STATUS_LINE}" == "online" || "${PM2_STATUS_LINE}" == "" ) ]]; then
+    echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} passed health check (${HEALTH_URL})${NC}"
+    return 0
+  fi
+
+  echo -e "${RED}[!] ${PROC_NAME} exited or failed health check under PM2 (status: ${PM2_STATUS_LINE:-unavailable}). Last 20 log lines:${NC}"
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 logs "${PROC_NAME}" --nostream --lines 20 2>/dev/null || true
+    pm2 delete "${PROC_NAME}" >/dev/null 2>&1 || true
+    pm2 save >/dev/null 2>&1 || true
+  fi
+  rm -f "${APP_DIR}"/core.[0-9]* 2>/dev/null || true
+
+  echo -e "${GOLD}[!] Switching ${PROC_NAME} to direct Node supervisor fallback...${NC}"
+  start_nohup_service "${PROC_NAME}" "${ENV_FILE}" "$@"
+
+  local fallback_attempts=0
+  while (( fallback_attempts < 8 )); do
+    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
+      echo -e "${GREEN}✅ ONLINE — ${PROC_NAME} recovered cleanly (${HEALTH_URL})${NC}"
+      return 0
+    fi
+    sleep 1
+    fallback_attempts=$((fallback_attempts + 1))
+  done
+
+  echo -e "${RED}[ERROR] ${PROC_NAME} failed to bind ${HEALTH_URL}. Recent logs:${NC}"
+  tail -n 20 "${RUN_DIR}/${PROC_NAME}.log" 2>/dev/null || true
+  return 1
 }
 
 resolve_writable_dir() {
@@ -710,10 +851,18 @@ install_all_in_one() {
   DISK_MB="$(df -m / 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)"
   CPU_CORES="$(nproc 2>/dev/null || echo 1)"
 
-  local FINAL_PORT
-  FINAL_PORT="$(find_available_port "${CLI_DAEMON_PORT}")"
   local NODE_SLUG
   NODE_SLUG="$(sanitize_node_slug "${CLI_NODE_NAME:-node-1}")"
+
+  # Stop any conflicting prior TigerCloud PM2 processes before inspecting ports
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 delete tigercloud-panel >/dev/null 2>&1 || true
+    pm2 delete "tigercloud-daemon-${NODE_SLUG}" >/dev/null 2>&1 || true
+  fi
+  free_port "${CLI_DAEMON_PORT:-1020}"
+
+  local FINAL_PORT
+  FINAL_PORT="$(find_available_port "${CLI_DAEMON_PORT}")"
 
   echo -e "${GREEN}[+] Auto-detected Host Hardware:${NC}"
   echo -e "    Public IP : ${CYAN}${VPS_IP}${NC}"
@@ -752,10 +901,15 @@ install_all_in_one() {
     APP_URL_VAL="http://${VPS_IP}:${PANEL_PORT}"
   fi
 
-  echo -e "${CYAN}[*] Installing dependencies & building TigerCloud Panel frontend...${NC}"
+  echo -e "${CYAN}[*] Installing dependencies & building TigerCloud Panel frontend + server...${NC}"
   cd "${APP_DIR}"
   npm install --legacy-peer-deps
-  npm run build
+  prepare_node_runtime
+  if ! npm run build; then
+    echo -e "${RED}[ERROR] Build failed (npm run build). Aborting PM2 startup.${NC}"
+    exit 1
+  fi
+  verify_build_artifacts "true"
 
   local EXISTING_JWT=""
   local EXISTING_NODE_TOKEN=""
@@ -822,23 +976,30 @@ install_all_in_one() {
 
   open_ufw_ports "${PANEL_PORT}/tcp" "${FINAL_PORT}/tcp" "25565:25600/tcp" "25565:25600/udp"
 
-  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
-    "MODE=panel" \
-    "NODE_ENV=production" \
-    "PORT=${PANEL_PORT}" \
-    "AUTO_LOCAL_NODE=true" \
-    "LOCAL_DAEMON_EXTERNAL=true" \
-    "NODE_SLUG=${NODE_SLUG}" \
-    "NODE_TOKEN=${EXISTING_NODE_TOKEN}" \
-    "VPS_IP=${VPS_IP}" \
-    "DAEMON_PORT=${FINAL_PORT}" \
-    "DATA_ROOT=${APP_DIR}/data" \
-    "SERVERS_DIR=${VOLUMES_DIR}" \
-    "BACKUPS_DIR=${APP_DIR}/data/backups" \
-    "VOLUMES_DIR=${VOLUMES_DIR}"
+  # Free chosen Panel & Daemon ports before launching PM2
+  free_port "${PANEL_PORT}"
+  free_port "${FINAL_PORT}"
 
-  echo -e "${CYAN}[*] Waiting for TigerCloud Panel (Port ${PANEL_PORT}) to initialize Node #1...${NC}"
-  sleep 2
+  local PANEL_ENV_ARGS=(
+    "MODE=panel"
+    "NODE_ENV=production"
+    "PORT=${PANEL_PORT}"
+    "AUTO_LOCAL_NODE=true"
+    "LOCAL_DAEMON_EXTERNAL=true"
+    "NODE_SLUG=${NODE_SLUG}"
+    "NODE_TOKEN=${EXISTING_NODE_TOKEN}"
+    "VPS_IP=${VPS_IP}"
+    "DAEMON_PORT=${FINAL_PORT}"
+    "DATA_ROOT=${APP_DIR}/data"
+    "SERVERS_DIR=${VOLUMES_DIR}"
+    "BACKUPS_DIR=${APP_DIR}/data/backups"
+    "VOLUMES_DIR=${VOLUMES_DIR}"
+  )
+
+  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" "${PANEL_ENV_ARGS[@]}"
+
+  echo -e "${CYAN}[*] Verifying TigerCloud Panel (Port ${PANEL_PORT}) startup...${NC}"
+  verify_or_fallback_service "tigercloud-panel" "${APP_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ENV_ARGS[@]}"
 
   local DAEMON_ENV_ARGS=(
     "MODE=daemon"
@@ -856,8 +1017,8 @@ install_all_in_one() {
 
   start_managed_service "${DAEMON_PROC_NAME}" "${NODE_ENV_FILE}" "${DAEMON_ENV_ARGS[@]}"
 
-  echo -e "${CYAN}[*] Waiting for ${DAEMON_PROC_NAME} (Port ${FINAL_PORT}) handshake with Panel...${NC}"
-  sleep 3
+  echo -e "${CYAN}[*] Verifying ${DAEMON_PROC_NAME} (Port ${FINAL_PORT}) startup & handshake...${NC}"
+  verify_or_fallback_service "${DAEMON_PROC_NAME}" "${NODE_ENV_FILE}" "http://127.0.0.1:${FINAL_PORT}/health" "${DAEMON_ENV_ARGS[@]}"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
@@ -905,10 +1066,15 @@ install_panel_only() {
     fi
   fi
 
-  echo -e "${CYAN}[*] Installing Panel dependencies & building production frontend...${NC}"
+  echo -e "${CYAN}[*] Installing Panel dependencies & building production frontend + server...${NC}"
   cd "${APP_DIR}"
   npm install --legacy-peer-deps
-  npm run build
+  prepare_node_runtime
+  if ! npm run build; then
+    echo -e "${RED}[ERROR] Build failed (npm run build). Aborting PM2 startup.${NC}"
+    exit 1
+  fi
+  verify_build_artifacts "true"
 
   local EXISTING_JWT=""
   if [[ -f "${APP_DIR}/.env" ]] && grep -q '^JWT_SECRET=' "${APP_DIR}/.env"; then
@@ -942,11 +1108,20 @@ EOF
   fi
   open_ufw_ports "${PANEL_PORT}/tcp" "80/tcp" "443/tcp"
 
-  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" \
-    "MODE=panel" \
-    "NODE_ENV=production" \
-    "PORT=${PANEL_PORT}" \
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 delete tigercloud-panel >/dev/null 2>&1 || true
+  fi
+  free_port "${PANEL_PORT}"
+
+  local PANEL_ONLY_ARGS=(
+    "MODE=panel"
+    "NODE_ENV=production"
+    "PORT=${PANEL_PORT}"
     "AUTO_LOCAL_NODE=false"
+  )
+
+  start_managed_service "tigercloud-panel" "${APP_DIR}/.env" "${PANEL_ONLY_ARGS[@]}"
+  verify_or_fallback_service "tigercloud-panel" "${APP_DIR}/.env" "http://127.0.0.1:${PANEL_PORT}/api/health" "${PANEL_ONLY_ARGS[@]}"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"
@@ -1038,10 +1213,20 @@ install_daemon() {
 
   open_ufw_ports "${FINAL_PORT}/tcp" "25565:25600/tcp" "25565:25600/udp"
 
-  echo -e "${CYAN}[*] Installing Daemon runtime dependencies...${NC}"
+  echo -e "${CYAN}[*] Installing & compiling Daemon runtime...${NC}"
   cd "${APP_DIR}"
   if [[ ! -d "${APP_DIR}/node_modules" ]]; then
     npm install --legacy-peer-deps
+  fi
+  prepare_node_runtime
+  if ! npm run build:server; then
+    echo -e "${RED}[ERROR] Server build failed (npm run build:server). Aborting PM2 startup.${NC}"
+    exit 1
+  fi
+  verify_build_artifacts "false"
+
+  if command -v pm2 >/dev/null 2>&1; then
+    pm2 delete "${PM2_PROC_NAME}" >/dev/null 2>&1 || true
   fi
 
   local SERVICE_ENV_ARGS=(
@@ -1060,8 +1245,8 @@ install_daemon() {
 
   start_managed_service "${PM2_PROC_NAME}" "${NODE_ENV_FILE}" "${SERVICE_ENV_ARGS[@]}"
 
-  echo -e "${CYAN}[*] Waiting for ${PM2_PROC_NAME} handshake with ${INPUT_PANEL_URL}...${NC}"
-  sleep 2
+  echo -e "${CYAN}[*] Verifying ${PM2_PROC_NAME} (Port ${FINAL_PORT}) startup & handshake...${NC}"
+  verify_or_fallback_service "${PM2_PROC_NAME}" "${NODE_ENV_FILE}" "http://127.0.0.1:${FINAL_PORT}/health" "${SERVICE_ENV_ARGS[@]}"
 
   echo ""
   echo -e "${GREEN}==============================================================${NC}"

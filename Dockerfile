@@ -39,19 +39,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     tini \
   && rm -rf /var/lib/apt/lists/* \
-  && npm install -g tsx@^4.21.0 \
   && npm cache clean --force
 
 COPY package.json .npmrc ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY server.ts tsconfig.json ecosystem.config.cjs ecosystem.config.js ./
-COPY server ./server
+COPY ecosystem.config.cjs ecosystem.config.js ./
 
-RUN mkdir -p /app/node_modules/.bin /var/lib/tigercloud/data /var/lib/tigercloud/volumes /var/lib/tigercloud/backups \
-  && ln -sf "$(command -v tsx)" /app/node_modules/.bin/tsx
+RUN mkdir -p /var/lib/tigercloud/data /var/lib/tigercloud/volumes /var/lib/tigercloud/backups
 
 ENV NODE_ENV=production \
+    UV_THREADPOOL_SIZE=4 \
     MODE=both \
     PORT=3000 \
     DAEMON_PORT=1020 \

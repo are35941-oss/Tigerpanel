@@ -35,6 +35,8 @@ function loadEnvFile(filePath) {
 }
 
 const dotEnv = loadEnvFile(path.join(appDir, '.env'));
+const compiledServer = path.join(appDir, 'dist', 'server', 'server.mjs');
+const useCompiled = fs.existsSync(compiledServer);
 const tsxBin = path.join(appDir, 'node_modules', '.bin', 'tsx');
 const nodeSlug =
   (process.env.NODE_SLUG || dotEnv.NODE_SLUG || 'node-1').replace(/[^a-zA-Z0-9_-]/g, '') || 'node-1';
@@ -46,19 +48,21 @@ export default {
   apps: [
     {
       name: 'tigercloud-panel',
-      script: tsxBin,
-      args: 'server.ts',
+      script: useCompiled ? compiledServer : tsxBin,
+      ...(useCompiled ? {} : { args: 'server.ts' }),
       cwd: appDir,
-      interpreter: 'none',
+      interpreter: useCompiled ? 'node' : 'none',
       instances: 1,
       exec_mode: 'fork',
       autorestart: true,
       watch: false,
-      max_restarts: 30,
-      restart_delay: 3000,
+      max_restarts: 5,
+      restart_delay: 5000,
+      min_uptime: '10s',
       env: {
         ...dotEnv,
         NODE_ENV: 'production',
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '4',
         MODE: process.env.MODE || dotEnv.MODE || 'both',
         PORT: panelPort,
         DAEMON_PORT: daemonPort,
@@ -66,18 +70,20 @@ export default {
     },
     {
       name: `tigercloud-daemon-${nodeSlug}`,
-      script: tsxBin,
-      args: 'server.ts',
+      script: useCompiled ? compiledServer : tsxBin,
+      ...(useCompiled ? {} : { args: 'server.ts' }),
       cwd: appDir,
-      interpreter: 'none',
+      interpreter: useCompiled ? 'node' : 'none',
       instances: 1,
       exec_mode: 'fork',
       autorestart: true,
       watch: false,
-      max_restarts: 50,
-      restart_delay: 3000,
+      max_restarts: 5,
+      restart_delay: 5000,
+      min_uptime: '10s',
       env: {
         NODE_ENV: 'production',
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '4',
         MODE: 'daemon',
         NODE_SLUG: nodeSlug,
         DAEMON_PORT: daemonPort,

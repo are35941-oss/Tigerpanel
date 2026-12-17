@@ -179,7 +179,7 @@ export class ServerRuntimeManager {
       const parsedDaemonPort = Number(process.env.DAEMON_PORT || DEFAULT_DAEMON_PORT);
       const daemonPort = validateDaemonPort(parsedDaemonPort) ? parsedDaemonPort : DEFAULT_DAEMON_PORT;
       const envToken = String(process.env.NODE_TOKEN ?? '').trim();
-      const validEnvToken = /^tc_node_[a-f0-9]{16,128}$/i.test(envToken) ? envToken : '';
+      const validEnvToken = /^tc_node_[a-z0-9_-]{16,128}$/i.test(envToken) ? envToken : '';
       const externalDaemon =
         String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim().toLowerCase() === 'true' ||
         String(process.env.LOCAL_DAEMON_EXTERNAL ?? '').trim() === '1';
